@@ -307,8 +307,7 @@ struct llama_hparams {
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
 
-
-    bool     indexer_kpool_compact = false;
+    bool     indexer_key_cache_compact = false;
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;
@@ -380,7 +379,6 @@ struct llama_hparams {
     enum llama_pooling_type      pooling_type_cls        = LLAMA_POOLING_TYPE_UNSPECIFIED; // pooling before the classifier head (RANK)
     enum llama_rope_type         rope_type               = LLAMA_ROPE_TYPE_NONE;
     enum llama_rope_scaling_type rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;
-
 
     // Resolved FFN gated activation flavor for archs that read
     // `<arch>.hidden_activation` from the GGUF (e.g. ModernBert derivatives).
@@ -533,7 +531,6 @@ struct llama_hparams {
 
         return false;
     }
-
 
     bool use_mrope() const;
 };

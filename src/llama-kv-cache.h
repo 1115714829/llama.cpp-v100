@@ -161,6 +161,9 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
+    bool move_metadata(const llama_kv_cache & source);
+    void open_cell() const { upload_rot_tensors(); }
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;
@@ -192,18 +195,11 @@ public:
     // graph_build API
     //
 
-
-
     uint32_t get_n_kv(const slot_info & sinfo, bool full = false) const;
-
-
 
     uint32_t get_n_kv_used(const llama_kv_cells & cells) const;
 
-
     void set_kq_range_allowed(bool allowed) override;
-
-
 
     void set_view_full(bool enable) { view_full = enable; }
     bool get_view_full() const { return view_full; }
@@ -241,7 +237,6 @@ public:
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
 
-
     ggml_tensor * build_input_k_rot(int32_t il) const;
     ggml_tensor * build_input_v_rot(int32_t il) const;
 
@@ -253,18 +248,9 @@ public:
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
-
-
-
-
-
     bool get_kq_range_ok(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 
-
     bool get_kq_range_reserve() const;
-
-
-
 
     void set_input_kq_range(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
@@ -290,7 +276,6 @@ private:
 
         ggml_tensor * k;
         ggml_tensor * v;
-
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
@@ -319,9 +304,7 @@ private:
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
-
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
-
 
     std::vector<ggml_tensor *> attn_rot_tensors;
 
@@ -331,9 +314,7 @@ private:
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
-
     bool view_full = false;
-
 
     bool kq_range_enabled = false;
 
@@ -366,7 +347,6 @@ private:
 
     size_t size_k_bytes() const;
     size_t size_v_bytes() const;
-
 
     void upload_rot_tensors() const;
 
@@ -445,7 +425,6 @@ public:
 
     uint32_t get_n_kv() const;
 
-
     bool get_kq_range() const {
         return kq_range;
     }
@@ -517,7 +496,6 @@ private:
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
-
 
     bool kq_range = false;
 };

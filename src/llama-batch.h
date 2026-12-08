@@ -92,7 +92,7 @@ struct llama_hparams;
 size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams);
 
 // MTP contexts also take the target model's hidden state (n_embd_out size), 0 = no state input
-// (h_nextn_sink_ok: the MTP graph reads the h rows from the device sink, so it has no host state input)
+
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, bool h_nextn_sink_ok, const llama_hparams & hparams);
 
 struct llama_batch_ext {
@@ -108,8 +108,6 @@ struct llama_batch_ext {
     // actual embd row width of this batch, set by the first set_token_embd()
     // must be either n_embd_inp or n_embd_inp_enc; encode/decode verify it against the graph input
     size_t n_embd = 0;
-
-
 
     bool embd_on_device = false;
 
@@ -195,7 +193,7 @@ public:
     llama_ubatch split_seq(uint32_t n_ubatch);
 
     // a helper method for creating a well-defined ubatch of tokens
-    // n_embd > 0 creates an embd ubatch with that row width (e.g. for graph reserve)
+
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs, uint32_t n_embd = 0);
 
 private:
@@ -227,7 +225,6 @@ private:
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
-
 
     bool                        embd_on_device     = false;
     float                       embd_on_device_tag = 0.0f;
@@ -275,7 +272,7 @@ struct llama_batch_compat {
     llama_batch_ext * batch_ext;
 
     // n_embd_row is the embd row width of batch_inp, 0 = use the decoder width
-    // if embd_on_device is true, the embd rows are only placeholders and are not copied to the host
+
     llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row = 0, bool embd_on_device = false);
     ~llama_batch_compat();
 

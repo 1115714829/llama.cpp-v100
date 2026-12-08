@@ -1,4 +1,16 @@
-// Portions from Strata and its AC922 fork; Copyright (c) 2026 Niko1221 and the Strata contributors (MIT); see licenses/LICENSE-strata.
+// Reader for the raw rows of the PLE n-gram table.
+//
+// The table stays in the GGUF shard on disk: the rows an ubatch needs are read with O_DIRECT and
+// copied into a small host buffer, which the graph uploads as a plain input tensor. The GPU then
+// runs the same GET_ROWS kernel on the same bytes as in the pinned path, so the output is bit for
+// bit the same.
+//
+// Adapted from Strata (https://github.com/Niko1221/Strata @ 011c9e600, MIT, see licenses/LICENSE-strata):
+//   src/ngram/ple_reader.cpp             - block level dedup, offset ordering, row copy-out
+//   src/platform/direct_file.cpp:263-366 - blocking pread pool, the thread count is the queue depth
+// and from Strata-AC922 (https://github.com/eelgaev/Strata-AC922 @ 8eef05e18, MIT, see licenses/LICENSE-strata):
+//   include/strata/platform/thread_affinity.hpp - release_inherited_pin (the helper threads must not
+//   inherit the single CPU pin of the host thread)
 
 #include "llama-ple-reader.h"
 #include "llama-impl.h"
@@ -9,7 +21,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -39,24 +50,24 @@ constexpr int PLE_READER_THREADS = 64;
 
 constexpr size_t PLE_BLOCK_SIZES[] = { 512, 4096 };
 
-struct ple_copy {
-    uint32_t src_rel;
-    uint32_t dst_rel;
-    uint32_t len;
+struct reader_span {
+    uint32_t src_rel;   
+    uint32_t dst_rel;   
+    uint32_t len;       
 };
 
-struct ple_task {
-    uint64_t off;
-    size_t   len;
-    uint8_t * buf;
-    uint32_t slot;
+struct reader_request {
+    uint64_t off;       
+    size_t   len;       
+    uint8_t * buf;      
+    uint32_t slot;      
     uint32_t first_copy;
     uint32_t n_copies;
 };
 
-struct ple_group {
-    uint64_t off;
-    size_t   len;
+struct reader_batch {
+    uint64_t off;       
+    size_t   len;       
     uint32_t first_copy;
     uint32_t n_copies;
 };
@@ -219,27 +230,27 @@ static void ple_set_affinity(const std::vector<int> & cpus) {
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
-#endif
+#endif  
 
-static ssize_t ple_read_range(int fd, uint8_t * buf, size_t len, uint64_t off, uint64_t file_size, bool direct, size_t block_size, int & err) {
+static ssize_t reader_read_span(int fd, uint8_t * buf, size_t len, uint64_t off, uint64_t file_size, bool direct, size_t block_size, int & err) {
     size_t done = 0;
 
     while (done < len) {
         const ssize_t n = pread(fd, buf + done, len - done, (off_t) (off + done));
         if (n < 0) {
             if (errno == EINTR) {
-                continue;
+                continue;  
             }
             err = errno;
             return -1;
         }
         if (n == 0) {
-            break;
+            break;  
         }
         done += (size_t) n;
         if (done < len) {
             if (off + done >= file_size) {
-                break;
+                break;  
             }
             if (direct) {
 
@@ -262,11 +273,13 @@ public:
             std::lock_guard<std::mutex> batch_lock(mtx_batch);
             closed = true;
         }
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            stop = true;
+        for (auto & slot : mailboxes) {
+            {
+                std::lock_guard<std::mutex> lock(slot.mutex);
+                slot.stop = true;
+            }
+            slot.cv.notify_one();
         }
-        cv_work.notify_all();
         for (auto & w : workers) {
             if (w.joinable()) {
                 w.join();
@@ -354,9 +367,7 @@ public:
 
         cur_dst = dst;
 
-        if (!dispatch()) {
-            return false;
-        }
+        dispatch_indexed();
 
         if (failed.load()) {
             LLAMA_LOG_ERROR("%s: reading the n-gram table failed: %s\n", __func__, strerror(read_error.load()));
@@ -506,13 +517,6 @@ private:
             slots[i] = (uint8_t *) p;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            for (int i = 0; i < PLE_READER_THREADS; ++i) {
-                free_slots.push_back(i);
-            }
-        }
-
 #if defined(__linux__)
 
         cpuset       = ple_cpuset_cpus();
@@ -550,7 +554,7 @@ private:
         while (i < order.size()) {
             const uint64_t b0 = (offset + (uint64_t) order[i].first * row_bytes) / block_size;
 
-            ple_group g;
+            reader_batch g;
             g.off        = b0*block_size;
             g.len        = 0;
             g.first_copy = (uint32_t) copies.size();
@@ -563,7 +567,7 @@ private:
                 const uint64_t file_off = offset + (uint64_t) row * row_bytes;
 
                 if (file_off / block_size != b0) {
-                    break;
+                    break;  
                 }
 
                 b1_max = std::max(b1_max, (file_off + row_bytes - 1) / block_size);
@@ -572,7 +576,7 @@ private:
 
                 while (i < order.size() && order[i].first == row) {
                     const uint32_t pos = order[i].second;
-                    ple_copy cp;
+                    reader_span cp;
                     cp.src_rel = src_rel;
                     cp.dst_rel = pos*row_bytes;
                     cp.len     = (uint32_t) row_bytes;
@@ -592,32 +596,49 @@ private:
         return true;
     }
 
-    bool dispatch() {
-        std::unique_lock<std::mutex> lock(mtx);
-
-        for (const auto & g : groups) {
-            cv_done.wait(lock, [this]{ return !free_slots.empty(); });
-
-            ple_task t;
-            t.off        = g.off;
-            t.len        = g.len;
-            t.slot       = free_slots.back();
-            t.first_copy = g.first_copy;
-            t.n_copies   = g.n_copies;
-            t.buf        = slots[t.slot];
-
-            free_slots.pop_back();
-            queue.push_back(t);
-            n_pending++;
-
-            lock.unlock();
-            cv_work.notify_one();
-            lock.lock();
+    bool dispatch_indexed() {
+        const size_t active = std::min(groups.size(), slots.size());
+        if (active == 0) {
+            return true;
         }
-
-        cv_done.wait(lock, [this]{ return n_pending == 0; });
-
+        next_group.store(active, std::memory_order_relaxed);
+        remaining.store(active, std::memory_order_relaxed);
+        for (size_t i = 0; i < active; ++i) {
+            auto & slot = mailboxes[i];
+            {
+                std::lock_guard<std::mutex> lock(slot.mutex);
+                slot.ready = true;
+            }
+            slot.cv.notify_one();
+        }
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_done.wait(lock, [this]{ return indexed_done; });
+        indexed_done = false;
         return true;
+    }
+
+    void worker_indexed(size_t id) {
+        auto & slot = mailboxes[id];
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(slot.mutex);
+                slot.cv.wait(lock, [&slot]{ return slot.stop || slot.ready; });
+                if (slot.stop) {
+                    return;
+                }
+                slot.ready = false;
+            }
+
+            for (size_t i = id; i < groups.size(); i = next_group.fetch_add(1, std::memory_order_relaxed)) {
+                const auto & g = groups[i];
+                execute({ g.off, g.len, slots[id], (uint32_t) id, g.first_copy, g.n_copies });
+            }
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(mtx);
+                indexed_done = true;
+                cv_done.notify_one();
+            }
+        }
     }
 
     void worker(int id) {
@@ -629,56 +650,37 @@ private:
         }
 #endif
 
-        for (;;) {
-            ple_task t;
-            {
-                std::unique_lock<std::mutex> lock(mtx);
-                cv_work.wait(lock, [this]{ return stop || !queue.empty(); });
-                if (queue.empty()) {
-                    if (stop) {
-                        return;
-                    }
-                    continue;
+        worker_indexed((size_t) id);
+    }
+
+    void execute(const reader_request & t) {
+        int err = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const ssize_t nread = reader_read_span(fd, t.buf, t.len, t.off, file_size, direct, block_size, err);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        double cur = max_latency_ms.load();
+        while (ms > cur && !max_latency_ms.compare_exchange_weak(cur, ms)) {
+
+        }
+
+        if (nread < 0) {
+            read_error.store(err);
+            failed.store(true);
+        } else {
+            bytes_read += (uint64_t) nread;
+            for (uint32_t c = 0; c < t.n_copies; ++c) {
+                const reader_span & cp = copies[t.first_copy + c];
+                if ((size_t) cp.src_rel + cp.len > (size_t) nread) {
+                    LLAMA_LOG_ERROR("%s: short read at offset %llu (%zd of %zu bytes)\n",
+                            __func__, (unsigned long long) t.off, nread, t.len);
+                    read_error.store(EIO);
+                    failed.store(true);
+                    break;
                 }
-                t = queue.front();
-                queue.pop_front();
+                memcpy(cur_dst + cp.dst_rel, t.buf + cp.src_rel, cp.len);
             }
-
-            int err = 0;
-            const auto t0 = std::chrono::steady_clock::now();
-            const ssize_t nread = ple_read_range(fd, t.buf, t.len, t.off, file_size, direct, block_size, err);
-            const auto t1 = std::chrono::steady_clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-            double cur = max_latency_ms.load();
-            while (ms > cur && !max_latency_ms.compare_exchange_weak(cur, ms)) {
-
-            }
-
-            if (nread < 0) {
-                read_error.store(err);
-                failed.store(true);
-            } else {
-                bytes_read += (uint64_t) nread;
-                for (uint32_t c = 0; c < t.n_copies; ++c) {
-                    const ple_copy & cp = copies[t.first_copy + c];
-                    if ((size_t) cp.src_rel + cp.len > (size_t) nread) {
-                        LLAMA_LOG_ERROR("%s: short read at offset %llu (%zd of %zu bytes)\n",
-                                __func__, (unsigned long long) t.off, nread, t.len);
-                        read_error.store(EIO);
-                        failed.store(true);
-                        break;
-                    }
-                    memcpy(cur_dst + cp.dst_rel, t.buf + cp.src_rel, cp.len);
-                }
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                --n_pending;
-                free_slots.push_back(t.slot);
-            }
-            cv_done.notify_all();
         }
     }
 
@@ -696,18 +698,24 @@ private:
 
     std::vector<std::thread> workers;
     std::vector<uint8_t *>   slots;
-    std::deque<ple_task>     queue;
-    std::vector<uint32_t>    free_slots;
     std::mutex               mtx;
-    std::condition_variable  cv_work;
     std::condition_variable  cv_done;
-    int                      n_pending = 0;
-    bool                     stop      = false;
+
+    struct mailbox {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool ready = false;
+        bool stop = false;
+    };
+    mailbox mailboxes[PLE_READER_THREADS];
+    std::atomic<size_t> next_group { 0 };
+    std::atomic<size_t> remaining { 0 };
+    bool indexed_done = false;
 
     mutable std::mutex   mtx_batch;
     std::vector<std::pair<int32_t, uint32_t>> order;
-    std::vector<ple_group>   groups;
-    std::vector<ple_copy>    copies;
+    std::vector<reader_batch>   groups;
+    std::vector<reader_span>    copies;
     uint8_t *                cur_dst   = nullptr;
     size_t                   n_unique  = 0;
 
@@ -719,10 +727,10 @@ private:
     llama_ple_reader::stats st;
 
 #if defined(__linux__)
-    std::vector<int> cpuset;
-    std::vector<int> thread_cpus;
+    std::vector<int> cpuset;        
+    std::vector<int> thread_cpus;   
 #endif
-    std::vector<int> threads_per_node;
+    std::vector<int> threads_per_node;  
 };
 
 std::mutex g_impl_mtx;
@@ -753,9 +761,9 @@ static ple_reader_impl * ple_impl_for(const llama_ple_reader * reader, bool crea
     return res;
 }
 
-}
+}  
 
-#endif
+#endif  
 
 bool llama_ple_reader::read_rows(const int32_t * rows, size_t n, uint8_t * dst) {
 #if !LLAMA_PLE_POSIX

@@ -642,11 +642,8 @@ static void test_reallocation() {
     }
 }
 
-
-
-
 static void test_unread_leaf_grows() {
-    dummy_backend    backend = dummy_backend_init(256, /*align*/ 4);
+    dummy_backend    backend = dummy_backend_init(256,   4);
     ggml_gallocr_ptr galloc;
     {
         auto [ctx, graph, ctx_ptr] = make_context();
@@ -685,15 +682,10 @@ static void test_unread_leaf_grows() {
     }
 }
 
-
-
-
-
 static void test_node_slot() {
     const size_t align = 16;
     dummy_backend    backend = dummy_backend_init(1024, align);
     ggml_gallocr_ptr galloc;
-
 
     const auto check_slots = [&](ggml_cgraph * graph, ggml_tensor * q0, ggml_tensor * q1,
                                  size_t * off0, size_t * size0, size_t * off1, size_t * size1) {
@@ -722,7 +714,6 @@ static void test_node_slot() {
         }
         GGML_ASSERT(!ggml_gallocr_get_node_slot(galloc.get(), graph->n_nodes, nullptr, nullptr, nullptr, nullptr));
     };
-
 
     const auto build = [](ggml_context * ctx, ggml_cgraph * graph, size_t bytes, ggml_tensor ** q0, ggml_tensor ** q1) {
         ggml_tensor * x0 = make_input_with_size(ctx, bytes);

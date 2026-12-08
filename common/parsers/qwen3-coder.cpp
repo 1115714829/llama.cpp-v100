@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+#include <exception>
+
 common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
                                                               const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -20,12 +22,26 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
     auto is_qwen3_coder  = !supports_reasoning;
 
+    bool compact_think = false;
+    if (supports_reasoning) {
+        autoparser::generation_params probe;
+        probe.messages = json::array({ { { "role", "user" }, { "content", "x" } } });
+        probe.add_generation_prompt = true;
+        probe.enable_thinking = false;
+        try {
+            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
+        } catch (const std::exception &) {
+
+        }
+    }
+
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
         // The newline variant comes first so it is included in the forced message
         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
-        data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
+        data.thinking_end_tags = compact_think ? std::vector<std::string>{ "</think>", "<tool_call>" }
+                                               : std::vector<std::string>{ "\n</think>", "</think>", "<tool_call>" };
         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
     }
 
@@ -37,6 +53,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
     };
 
+    if (compact_think) {
+        data.message_delimiters.add(COMMON_CHAT_ROLE_TOOL, "<|im_start|>tool\n");
+    }
+
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
@@ -47,9 +67,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
         data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
+            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += "\n</think>\n\n";
+                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {

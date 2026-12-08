@@ -1,4 +1,3 @@
-#include "../ggml-impl.h"
 #include "fp8-sm70.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -84,7 +83,7 @@ __global__ void store_result(const float * tile, int padded_m, float * dst, size
     const float v = tile[col * padded_m + row];
     out[row] = scale ? v * *scale : v;
 }
-}
+}  
 
 size_t ggml_cuda_fp8_sm70_workspace_size() { return WORK_BYTES; }
 
@@ -303,14 +302,14 @@ void ggml_cuda_mul_mat_fp8_sm70(ggml_backend_cuda_context & ctx, const ggml_tens
     static bool traced = false;
     if (!traced) {
         traced = true;
-        GGML_LOG_DEBUG("fp8 mm %lld %lld %lld %s\n",
+        fprintf(stderr, "ggml-cuda: fp8-sm70 mul_mat production hit: m=%lld n=%lld k=%lld src1=%s\n",
                 (long long) m, (long long) n, (long long) k, ggml_type_name(src1->type));
 
         const ggml_cuda_fp8_sm70_counters * c = ggml_cuda_fp8_sm70_device_counters(ws.get());
         ggml_cuda_fp8_sm70_counters h = {};
         if (cudaMemcpyAsync(&h, c, sizeof(h), cudaMemcpyDeviceToHost, ctx.stream()) == cudaSuccess &&
             cudaStreamSynchronize(ctx.stream()) == cudaSuccess) {
-            GGML_LOG_DEBUG("fp8 run %d %llu %llu\n",
+            fprintf(stderr, "ggml-cuda: fp8-sm70 hardware execution: arch=%d decoded=%llu conversion_launches=%llu\n",
                     h.conversion_arch, h.decoded_elements, h.conversion_launches);
         }
     }

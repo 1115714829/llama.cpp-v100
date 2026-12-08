@@ -96,10 +96,6 @@ static __global__ void quantize_q8_1(
     y[ib].qs[iqs] = q;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
 
-
-
-
-
     sum  = warp_reduce_sum<QK8_1>((float) q);
 #endif
 
@@ -516,7 +512,6 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-
     const float d_inv = 127.0f / amax;
     char4 q;
     q.x = roundf(xi.x*d_inv);
@@ -528,9 +523,6 @@ static __global__ void quantize_mmq_q8_1(
     float sum;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
-
-
-
 
         sum = (float) q.x + (float) q.y + (float) q.z + (float) q.w;
 #else

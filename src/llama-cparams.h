@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -16,6 +17,7 @@ struct llama_cparams {
     uint32_t n_ubatch;
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
+    uint32_t n_mtp_qsa_rollback;
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation
@@ -64,14 +66,10 @@ struct llama_cparams {
     int32_t logits_topk        = 0;
     int32_t logits_topk_shards = 1;
 
-
-
     int32_t logits_topk_shard_max = 0;
     int32_t logits_topk_shard_off[LLAMA_MAX_DEVICES] = {0};
 
     bool    logits_topk_active = false;
-
-
 
     bool    logits_topk_only   = false;
 
@@ -84,6 +82,25 @@ struct llama_cparams {
 
     llama_context * ctx_other;
 
+    struct ggml_tensor * draft_vocab_head = nullptr;
+    struct ggml_tensor * draft_vocab_ids  = nullptr;
 
     const llama_model * model_tgt = nullptr;
+    struct ggml_tensor * mtp_tok_embd = nullptr;
 };
+
+inline bool llama_draft_vocab_auto_room(size_t total_bytes) {
+    static constexpr size_t amply_vram = 24ull*1024*1024*1024;  
+    return total_bytes >= amply_vram;
+}
+
+inline std::string llama_draft_vocab_resolve_mode(const char * requested, size_t total_bytes) {
+    const std::string mode = requested ? requested : "auto";
+    if (mode != "auto" && mode != "full" && mode != "bilingual") {
+        return std::string();
+    }
+    if (mode == "auto") {
+        return llama_draft_vocab_auto_room(total_bytes) ? "bilingual" : "full";
+    }
+    return mode;
+}

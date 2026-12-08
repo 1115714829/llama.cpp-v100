@@ -1545,7 +1545,6 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
             }
         }
 
-
         if (i == 0) {
             llama_synchronize(ctx);
             const auto t_end = std::chrono::high_resolution_clock::now();
@@ -1596,7 +1595,6 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
             LOG("Unexpected negative standard deviation of log(prob)\n");
         }
     }
-
 
     return true;
 }

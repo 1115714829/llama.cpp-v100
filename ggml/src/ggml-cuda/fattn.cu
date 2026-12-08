@@ -127,9 +127,6 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
-
-
-
 static __global__ void flash_attn_range_to_dense_mask(
         const char * __restrict__ range, half * __restrict__ dst, const int64_t n_kv,
         const int64_t ne1, const int64_t ne2, const int64_t ne3,
@@ -153,7 +150,6 @@ static __global__ void flash_attn_range_to_dense_mask(
         }
     }
 }
-
 
 static ggml_tensor ggml_cuda_fattn_dense_mask_desc(const ggml_tensor * mask, int64_t n_kv) {
     ggml_tensor m = *mask;
@@ -580,9 +576,6 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-
-
-
 static bool ggml_cuda_flash_attn_ext_mma_f16_volta_fits(const int device, const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -598,8 +591,6 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_volta_fits(const int device, const 
 
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
-
-
 
     int ncols2;
     if (DKQ == 192) {
@@ -632,7 +623,6 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_volta_fits(const int device, const 
         }
     }
 
-
     int ncols1;
     if (ncols2 <= 16 && Q->ne[1] <= 16/ncols2) {
         ncols1 = 16/ncols2;
@@ -658,15 +648,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int cc = ggml_cuda_info().devices[device].cc;
 
-
-
     if (ggml_get_op_params_i32(dst, 5) != 0 && !ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, cc)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
     if (dst->src[3] && dst->src[3]->type == GGML_TYPE_I32) {
-
-
 
         if (ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, cc)) {
             return BEST_FATTN_KERNEL_SM70_GROUPED;
@@ -685,9 +671,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, cc)) {
         return BEST_FATTN_KERNEL_SM70_GROUPED;
     }
-
-
-
 
     if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
         if (ggml_cuda_sm70_d256_supported(cc, dst)) {
@@ -783,6 +766,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel) {
@@ -812,7 +796,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
-
+#endif
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
     int gqa_ratio_eff = 1;
     while (max_bias == 0.0f && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
@@ -820,12 +804,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
-        if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
+        const bool quant_vec = (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) &&
+            Q->ne[1] <= 2 && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+        if (can_use_vector_kernel && (Q->ne[1] * gqa_ratio_eff <= 2 || quant_vec)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        // On Volta tensor cores are only faster for sufficiently large matrices, and the variants
-        // that are too narrow or need too much shared memory are not usable on Volta
-        // (see ggml_cuda_flash_attn_ext_mma_f16_volta_fits).
+
         if (Q->ne[1] * gqa_ratio_eff <= 16 || !ggml_cuda_flash_attn_ext_mma_f16_volta_fits(device, dst)) {
 
             if (K->ne[0] == 576 && gqa_ratio % 4 != 0) {
@@ -836,6 +820,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
     if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if ((Q->ne[0] <= 64 && Q->ne[1] * gqa_ratio_eff > 8)) {
@@ -857,7 +842,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
-
+#endif
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -931,7 +916,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_impl(ctx, dst);
             return;
         }
-
 
         const int64_t n_kv = dst->src[1]->ne[1];
 

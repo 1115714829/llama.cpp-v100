@@ -232,7 +232,6 @@ static ggml_tensor * glm5_conv1d(ggml_cgraph * gf, ggml_context * ctx0,
     return ggml_reshape_4d(ctx0, Xcur, head_dim, n_head, n_seq_tokens, n_seqs);
 }
 
-
 // K-pool indexer inputs
 class llama_model_glm5_next::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -241,7 +240,6 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-
 
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, false,
                               new_pool_idxs, new_pool_rep, ubatch, nullptr);

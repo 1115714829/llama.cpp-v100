@@ -335,7 +335,9 @@ int main(int argc, char ** argv) {
     // one model per thread: fitting the params to the free memory would swap in a log callback
     //   that points to the stack of the thread doing the fit, which is only safe while no other
     //   thread is inside llama - and the models of this test are far too small to need it
-    params.fit_params = false;
+    if (!models_dir.empty()) {
+        params.fit_params = false;
+    }
 
     const std::vector<const ctx_test *> cases = select_cases(test_filter);
     if (cases.empty()) {

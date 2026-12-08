@@ -45,7 +45,7 @@ GGML_SAFE_IO_AUTHORITY_MEMBER bool authority_register(const ops * table) noexcep
 
 GGML_SAFE_IO_AUTHORITY_MEMBER const ops * authority_table() noexcept;
 
-}
-}
+}  
+}  
 
 #undef GGML_SAFE_IO_AUTHORITY_MEMBER

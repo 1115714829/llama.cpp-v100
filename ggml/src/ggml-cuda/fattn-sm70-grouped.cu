@@ -47,9 +47,6 @@ bool ggml_cuda_flash_attn_ext_sm70_grouped_supported(const ggml_tensor * dst, in
         return false;
     }
 
-
-
-
     const int32_t q_head_boundary = ggml_get_op_params_i32(dst, 5);
     if (q_head_boundary > 0) {
 
@@ -163,7 +160,6 @@ static void ggml_cuda_flash_attn_ext_sm70_grouped_launch(ggml_backend_cuda_conte
         dst_partial.ptr, dst_meta.ptr, (float *) dst->data, splits);
 }
 
-
 template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM>
 static void ggml_cuda_flash_attn_ext_sm70_grouped_select_kv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
@@ -177,7 +173,6 @@ static void ggml_cuda_flash_attn_ext_sm70_grouped_select_kv(ggml_backend_cuda_co
         GGML_ABORT("unsupported K/V type combination");
     }
 }
-
 
 template <int MAX_QUERY_TOKENS, bool NONUNIFORM>
 static void ggml_cuda_flash_attn_ext_sm70_grouped_select_heads(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -206,7 +201,6 @@ void ggml_cuda_flash_attn_ext_sm70_grouped(ggml_backend_cuda_context & ctx, ggml
     const ggml_tensor * Q = dst->src[0];
 
     GGML_ASSERT(ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, ggml_cuda_info().devices[ggml_cuda_get_device()].cc));
-
 
     GGML_ASSERT(ggml_get_op_params_i32(dst, 5) >= 0 && "q head boundary not filled in by the split backend");
     const bool nonuniform = ggml_get_op_params_i32(dst, 5) > 0;

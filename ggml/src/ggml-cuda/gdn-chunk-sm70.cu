@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 the llama.cpp authors
 // SPDX-License-Identifier: MIT
-// Portions from TileLang, FlashQLA and 1Cat-vLLM; see licenses/LICENSE-tilelang, licenses/LICENSE-FlashQLA and licenses/LICENSE-1Cat-vLLM.
+//
+// SM70 (Volta) chunked prefill for GATED_DELTA_NET, host side: dispatch
+// predicate, scratch layout, f32 -> f16 staging of q/k/v, chunk metadata and
+// kernel launches. Device kernel provenance: gdn-chunk-sm70/gdn-chunk-*.cuh
+// (TileLang 0.1.13 generated, FlashQLA sm70 path of 1Cat-vLLM; the generated cumsum is
+// used for Hv=12 and a hand written scan for other head counts).
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -548,7 +553,7 @@ __global__ void __launch_bounds__(128, 1) gdn_chunk_direct_kernel(const half_t* 
     }
   }
 }
-}
+}  
 
 using namespace gdn_chunk_sm70;
 
@@ -722,9 +727,9 @@ void ggml_cuda_gdn_chunk_sm70(ggml_backend_cuda_context & ctx, const ggml_cuda_g
     ggml_cuda_pool_alloc<half_t> v16(pool, n_v);
     ggml_cuda_pool_alloc<float>  gcum(pool, (size_t) n * H);
     ggml_cuda_pool_alloc<half_t> a(pool, (size_t) n * H * GDN_CHUNK_SM70_CHUNK);
-    static const bool direct = true;
+
     ggml_cuda_pool_alloc<half_t> o16(pool);
-    if (!direct) { o16.alloc(n_v); }
+
     ggml_cuda_pool_alloc<int>    meta(pool, 4 + 2 * (size_t) num_chunks);
 
     int * cu_seqlens    = meta.get();
@@ -760,7 +765,9 @@ void ggml_cuda_gdn_chunk_sm70(ggml_backend_cuda_context & ctx, const ggml_cuda_g
             k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, stream);
     }
 
-    if (direct) { return; }
+    // Direct output is the default; the chunk store runs only when it is turned off.
+    static constexpr bool kDirectOutput = true;
+    if (kDirectOutput) { return; }
     const int64_t n2 = n * H * (GDN_CHUNK_SM70_D / 2);
     const unsigned int n_blocks = (unsigned int) ((n2 + 255) / 256);
     gdn_chunk_store_kernel<<<n_blocks, 256, 0, stream>>>(
@@ -768,4 +775,4 @@ void ggml_cuda_gdn_chunk_sm70(ggml_backend_cuda_context & ctx, const ggml_cuda_g
     CUDA_CHECK(cudaGetLastError());
 }
 
-#endif
+#endif  

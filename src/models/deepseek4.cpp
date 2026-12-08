@@ -1358,7 +1358,6 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
     res->t_logits = cur;
 }
 
-
 llama_model_deepseek4::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
     graph(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "DEEPSEEK4 MTP requires n_layer_nextn > 0");

@@ -1,4 +1,8 @@
-// Portions from 1Cat-vLLM, v100-skinny and haohervchb/sglang-V100; see licenses/LICENSE-1Cat-vLLM and licenses/LICENSE-v100-skinny.
+// Q8_0 skinny GEMM for sm_70 (Volta).
+//
+// Adapted from 1Cat-vLLM csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu (Apache-2.0). The QPN8
+// execution layout is derived from dnv2003/v100-skinny (MIT) and its block-scale adaptation
+// in haohervchb/sglang-V100. See licenses/LICENSE-v100-skinny in the repository root.
 
 #include "common.cuh"
 #include "convert.cuh"
@@ -29,7 +33,7 @@ static int q8_skinny_split_k(const int64_t k) {
 __device__ __forceinline__ void s8x8_to_half2x4(uint2 q, half2 out[4]) {
     const unsigned x = q.x ^ 0x80808080u;
     const unsigned y = q.y ^ 0x80808080u;
-    const unsigned bias_bits = 0x64806480u;
+    const unsigned bias_bits = 0x64806480u;  
     const half2 bias = *reinterpret_cast<const half2 *>(&bias_bits);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -54,26 +58,89 @@ __global__ void q8_skinny_repack_kernel(const uint8_t * __restrict__ src, uint8_
     const int blocks_k = k >> 5;
     const int tile = tile0 + blockIdx.x;
     uint8_t * codes_tile = codes + (size_t) blockIdx.x * 32 * k;
-    for (int i = threadIdx.x; i < 32 * blocks_k; i += blockDim.x) {
-        const int row = i / blocks_k;
-        const int kb  = i - row * blocks_k;
-        const uint8_t * block = src + ((size_t) blockIdx.x * 32 + row) * blocks_k * 34 + (size_t) kb * 34;
+    const int lane   = (int) (threadIdx.x & 31u);
+    const int warp   = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int row    = qpn8_col_from_lane(lane);
+    const uint8_t * row_src = src + ((size_t) blockIdx.x * 32 + row) * (size_t) blocks_k * 34;
+    for (int kb = (int) blockIdx.y * nwarps + warp; kb < blocks_k; kb += (int) gridDim.y * nwarps) {
+        const uint8_t * block = row_src + (size_t) kb * 34;
         const half d = *reinterpret_cast<const half *>(block);
-        const uint8_t * qs = block + 2;
-        const int lane   = qpn8_lane_from_col(row & 31);
-        const int group0 = kb * 2;
+        const uint16_t * qs16 = reinterpret_cast<const uint16_t *>(block + 2);
+        union { uint8_t b[16]; uint16_t h[8]; } in0, in1;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            in0.h[j] = qs16[j];
+            in1.h[j] = qs16[8 + j];
+        }
+        union { uint8_t b[16]; uint4 v; } p0, p1;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             const int physical_k = qpn8_physical_k(j);
-            codes_tile[((size_t) (group0 + 0) * 32 + lane) * 16 + physical_k] = qs[j];
-            codes_tile[((size_t) (group0 + 1) * 32 + lane) * 16 + physical_k] = qs[16 + j];
+            p0.b[physical_k] = in0.b[j];
+            p1.b[physical_k] = in1.b[j];
         }
+        const int group0 = kb * 2;
+        *reinterpret_cast<uint4 *>(codes_tile + ((size_t) (group0 + 0) * 32 + lane) * 16) = p0.v;
+        *reinterpret_cast<uint4 *>(codes_tile + ((size_t) (group0 + 1) * 32 + lane) * 16) = p1.v;
         scales[(size_t) kb * n + tile * 32 + lane] = d;
     }
 #else
     NO_DEVICE_CODE;
     GGML_UNUSED_VARS(src, codes, scales, n, k, tile0);
 #endif
+}
+
+__global__ void q8_skinny_unpack_kernel(const uint8_t * __restrict__ codes, const half * __restrict__ scales,
+                                        uint8_t * __restrict__ dst, int n, int k, int tile0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const int blocks_k = k >> 5;
+    const int tile = tile0 + blockIdx.x;
+    const uint8_t * codes_tile = codes + (size_t) blockIdx.x * 32 * k;
+    const int lane   = (int) (threadIdx.x & 31u);
+    const int warp   = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int row    = qpn8_col_from_lane(lane);
+    uint8_t * row_dst = dst + ((size_t) blockIdx.x * 32 + row) * (size_t) blocks_k * 34;
+    for (int kb = (int) blockIdx.y * nwarps + warp; kb < blocks_k; kb += (int) gridDim.y * nwarps) {
+        uint8_t * block = row_dst + (size_t) kb * 34;
+        const int group0 = kb * 2;
+        const uint16_t d_bits = reinterpret_cast<const uint16_t *>(scales)[(size_t) kb * n + tile * 32 + lane];
+        *reinterpret_cast<uint16_t *>(block) = d_bits;
+        union { uint8_t b[16]; uint4 v; } p0, p1;
+        p0.v = *reinterpret_cast<const uint4 *>(codes_tile + ((size_t) (group0 + 0) * 32 + lane) * 16);
+        p1.v = *reinterpret_cast<const uint4 *>(codes_tile + ((size_t) (group0 + 1) * 32 + lane) * 16);
+        union { uint8_t b[16]; uint16_t h[8]; } out0, out1;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int physical_k = qpn8_physical_k(j);
+            out0.b[j] = p0.b[physical_k];
+            out1.b[j] = p1.b[physical_k];
+        }
+        uint16_t * qs16 = reinterpret_cast<uint16_t *>(block + 2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qs16[j]     = out0.h[j];
+            qs16[8 + j] = out1.h[j];
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, scales, dst, n, k, tile0);
+#endif
+}
+
+static __global__ void q8_extract_rows(const uint8_t * src, uint8_t * dst, const int32_t * ids, int n, int k) {
+    const int r = blockIdx.x, id = ids[r], lane = qpn8_lane_from_col(id % 32);
+    const uint8_t * tile = src + (size_t)(id / 32)*32*k;
+    for (int kb = threadIdx.x; kb < k/32; kb += blockDim.x) {
+        uint8_t * out = dst + ((size_t)r*(k/32) + kb)*34;
+        const size_t scale = (size_t)n*k + 2*((size_t)kb*n + (id/32)*32 + lane);
+        out[0] = src[scale]; out[1] = src[scale+1];
+        for (int j = 0; j < 32; ++j) {
+            out[2+j] = tile[(((size_t)kb*2+j/16)*32+lane)*16 + qpn8_physical_k(j%16)];
+        }
+    }
 }
 
 __global__ void q8_skinny_to_f16_kernel(half * __restrict__ output, const uint8_t * __restrict__ codes,
@@ -1291,7 +1358,7 @@ __global__ void __launch_bounds__((Gated ? 64 : 32) * (SplitK / Parts)) q8_skinn
     static_assert(!M1Only || RowTiles == 1, "Q8 skinny split M=1 specialization uses one row tile");
     constexpr int kWarps    = SplitK / Parts;
     constexpr int kProj     = Gated ? 2 : 1;
-    constexpr int kElements = M1Only ? 32 : RowTiles * 256;
+    const int kElements = M1Only ? 32 : 32 * m;
     __shared__ bool last_cta;
 
     const int lane          = threadIdx.x & 31;
@@ -1359,7 +1426,9 @@ __global__ void __launch_bounds__((Gated ? 64 : 32) * (SplitK / Parts)) q8_skinn
                     row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
                 const int output_col =
                     (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-                warp_partials[output_row * 32 + quadpair * 8 + output_col] = accum[row_tile][0][i];
+                if (output_row < m) {
+                    warp_partials[output_row * 32 + quadpair * 8 + output_col] = accum[row_tile][0][i];
+                }
             }
         }
     }
@@ -1436,7 +1505,7 @@ static int q8_skinny_split_parts(const int tiles, const int split_k) {
 }
 
 static size_t q8_skinny_split_scratch_floats(const int n, const int split_k, const bool gated, const int m) {
-    const int elements = m == 1 ? 32 : (m <= 8 ? 256 : 512);
+    const int elements = 32 * m;
     return (size_t) (n / 32) * (gated ? 2 : 1) * split_k * elements;
 }
 
@@ -1548,10 +1617,31 @@ static void q8_skinny_split_launch_single(const q8_skinny_config & config, const
     }
 }
 
-#endif
+#endif  
 
 bool ggml_cuda_q8_skinny_is_repacked(const ggml_tensor * t) {
     return t->extra == (const void *) &q8_skinny_marker;
+}
+
+bool ggml_cuda_q8_skinny_extract_rows(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * ids) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_q8_skinny_is_repacked(src)) {
+        GGML_ASSERT(src->type == GGML_TYPE_Q8_0 && dst->type == src->type && ids->type == GGML_TYPE_I32);
+        GGML_ASSERT(dst->ne[0] == src->ne[0] && dst->ne[1] == ggml_nelements(ids));
+        cudaPointerAttributes sa{}, da{};
+        CUDA_CHECK(cudaPointerGetAttributes(&sa, src->data));
+        CUDA_CHECK(cudaPointerGetAttributes(&da, dst->data));
+        GGML_ASSERT(sa.device == da.device && dst->buffer == ids->buffer);
+        ggml_cuda_set_device(da.device);
+        q8_extract_rows<<<dst->ne[1], 128>>>(static_cast<const uint8_t *>(src->data),
+                static_cast<uint8_t *>(dst->data), static_cast<const int32_t *>(ids->data), src->ne[1], src->ne[0]);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        return true;
+    }
+#endif
+    GGML_UNUSED_VARS(src, dst, ids);
+    return false;
 }
 
 bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
@@ -1565,10 +1655,9 @@ bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
     if (t->buffer == nullptr || ggml_backend_buffer_get_type(t->buffer) != ggml_backend_cuda_buffer_type(ggml_cuda_get_device())) {
         return false;
     }
+
+    if (ggml_backend_cuda_repack_blocks(t)) return false;
     if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        return false;
-    }
-    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_VOLTA) {
         return false;
     }
     if (!ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1) {
@@ -1583,16 +1672,48 @@ bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t) {
+static bool q8_skinny_repack_using(cudaStream_t stream, ggml_tensor * t,
+                                   void * staging, size_t staging_cap,
+                                   void * scales_tmp, size_t scales_cap) {
     const int64_t k = t->ne[0];
     const int64_t n = t->ne[1];
     const int64_t ntiles = n / 32;
     GGML_ASSERT(k >= 32 && ntiles >= 1);
     const size_t tile_src_bytes = 34 * (size_t) k;
     const size_t tile_dst_bytes = 32 * (size_t) k;
+    const size_t scales_bytes   = (size_t) n * k / 16;
+    if (!staging || !scales_tmp || staging_cap < tile_src_bytes || scales_cap < scales_bytes) {
+        return false;
+    }
+    size_t tiles_per_chunk = staging_cap / tile_src_bytes;
+    if (tiles_per_chunk > (size_t) ntiles) {
+        tiles_per_chunk = (size_t) ntiles;
+    }
+    uint8_t * data = (uint8_t *) t->data;
+    for (int64_t t0 = 0; t0 < ntiles; t0 += (int64_t) tiles_per_chunk) {
+        const int64_t t1 = std::min(t0 + (int64_t) tiles_per_chunk, ntiles);
+        CUDA_CHECK(cudaMemcpyAsync(staging, data + t0 * tile_src_bytes, (t1 - t0) * tile_src_bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+        const unsigned grid_y = (unsigned) std::max<int64_t>(1, ((k >> 5) + 7) / 8);
+        q8_skinny_repack_kernel<<<dim3((unsigned) (t1 - t0), grid_y), 256, 0, stream>>>(
+            (const uint8_t *) staging, data + t0 * tile_dst_bytes, (half *) scales_tmp,
+            (int) n, (int) k, (int) t0);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaMemcpyAsync(data + n * k, scales_tmp, scales_bytes, cudaMemcpyDeviceToDevice, stream));
+    t->extra = &q8_skinny_marker;
+    return true;
+}
+
+static bool q8_skinny_repack_self_staged(cudaStream_t stream, ggml_tensor * t) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    GGML_ASSERT(k >= 32 && ntiles >= 1);
+    const size_t tile_src_bytes = 34 * (size_t) k;
     const size_t scales_bytes = (size_t) n * k / 16;
 
-    constexpr size_t staging_max = 32ull * 1024 * 1024;
+    constexpr size_t staging_max = 8ull * 1024 * 1024;
     size_t tiles_per_chunk = staging_max / tile_src_bytes;
     if (tiles_per_chunk < 1) {
         tiles_per_chunk = 1;
@@ -1600,31 +1721,190 @@ void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_te
     if (tiles_per_chunk > (size_t) ntiles) {
         tiles_per_chunk = (size_t) ntiles;
     }
-
-    cudaStream_t stream = ctx.stream();
-    uint8_t * data = (uint8_t *) t->data;
+    const size_t staging_bytes = tiles_per_chunk * tile_src_bytes;
 
     void * staging = nullptr;
     void * scales_tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&staging, tiles_per_chunk * tile_src_bytes));
-    CUDA_CHECK(cudaMalloc(&scales_tmp, scales_bytes));
-
-    for (int64_t t0 = 0; t0 < ntiles; t0 += (int64_t) tiles_per_chunk) {
-        const int64_t t1 = std::min(t0 + (int64_t) tiles_per_chunk, ntiles);
-        CUDA_CHECK(cudaMemcpyAsync(staging, data + t0 * tile_src_bytes, (t1 - t0) * tile_src_bytes,
-                                   cudaMemcpyDeviceToDevice, stream));
-        q8_skinny_repack_kernel<<<(unsigned) (t1 - t0), 256, 0, stream>>>(
-            (const uint8_t *) staging, data + t0 * tile_dst_bytes, (half *) scales_tmp,
-            (int) n, (int) k, (int) t0);
-        CUDA_CHECK(cudaGetLastError());
+    if (cudaMalloc(&staging, staging_bytes) != cudaSuccess ||
+            cudaMalloc(&scales_tmp, scales_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (staging) (void) cudaFree(staging);
+        if (scales_tmp) (void) cudaFree(scales_tmp);
+        return false;
     }
-    CUDA_CHECK(cudaMemcpyAsync(data + n * k, scales_tmp, scales_bytes, cudaMemcpyDeviceToDevice, stream));
+
+    const bool ok = q8_skinny_repack_using(stream, t, staging, staging_bytes, scales_tmp, scales_bytes);
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaFree(staging));
     CUDA_CHECK(cudaFree(scales_tmp));
+    return ok;
+}
 
-    t->extra = &q8_skinny_marker;
+void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t) {
+    (void) q8_skinny_repack_self_staged(ctx.stream(), t);
+}
+
+bool ggml_cuda_q8_skinny_repack_ext(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    if (!t || ggml_cuda_q8_skinny_is_repacked(t)) {
+        return true;
+    }
+    if (!ggml_cuda_q8_skinny_can_repack(t)) {
+        return false;
+    }
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    const size_t codes_bytes  = (size_t) n * (size_t) k;
+    const size_t scales_bytes = (size_t) n * (size_t) k / 16;
+    const size_t total_bytes  = codes_bytes + scales_bytes;
+    if (ext_buf && ext_bytes >= total_bytes) {
+        uint8_t * data = (uint8_t *) t->data;
+        uint8_t * dst_codes = (uint8_t *) ext_buf;
+        half    * dst_scales = (half *) (dst_codes + codes_bytes);
+        const unsigned grid_y = (unsigned) std::max<int64_t>(1, ((k >> 5) + 7) / 8);
+        q8_skinny_repack_kernel<<<dim3((unsigned) ntiles, grid_y), 256, 0, stream>>>(
+            data, dst_codes, dst_scales, (int) n, (int) k, 0);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(data, dst_codes, total_bytes, cudaMemcpyDeviceToDevice, stream));
+        t->extra = &q8_skinny_marker;
+    } else {
+        const size_t tile_src = 34 * (size_t) k;
+        const size_t scales_aligned = (scales_bytes + 255) & ~size_t(255);
+        if (ext_buf && scales_aligned < ext_bytes && ext_bytes - scales_aligned >= tile_src) {
+
+            void * scales_tmp = ext_buf;
+            void * staging    = (uint8_t *) ext_buf + scales_aligned;
+            const size_t staging_cap = ext_bytes - scales_aligned;
+            if (!q8_skinny_repack_using(stream, t, staging, staging_cap, scales_tmp, scales_bytes)) {
+                return false;
+            }
+        } else {
+
+            GGML_LOG_WARN("%s: q8 layout repack scratch too small (ext_bytes=%zu, scales=%zu, tile=%zu), using a self-allocated scratch buffer\n",
+                          t->name, ext_bytes, scales_bytes, tile_src);
+            if (!q8_skinny_repack_self_staged(stream, t)) {
+                return false;
+            }
+        }
+    }
+    if (sync) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    return true;
+}
+
+static bool q8_skinny_unpack_using(cudaStream_t stream, ggml_tensor * t,
+                                   void * staging, size_t staging_cap,
+                                   void * scales_tmp, size_t scales_cap) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    const size_t tile_src_bytes = 34 * (size_t) k;
+    const size_t tile_dst_bytes = 32 * (size_t) k;
+    const size_t codes_bytes    = (size_t) n * (size_t) k;
+    const size_t scales_bytes   = (size_t) n * (size_t) k / 16;
+    if (!staging || !scales_tmp || staging_cap < tile_dst_bytes || scales_cap < scales_bytes) {
+        return false;
+    }
+    const size_t tiles_per_chunk = std::min<size_t>((size_t) ntiles, staging_cap / tile_dst_bytes);
+    const unsigned grid_y = (unsigned) std::max<int64_t>(1, ((k >> 5) + 7) / 8);
+    auto * data = static_cast<uint8_t *>(t->data);
+
+    CUDA_CHECK(cudaMemcpyAsync(scales_tmp, data + codes_bytes, scales_bytes, cudaMemcpyDeviceToDevice, stream));
+    for (int64_t t1 = ntiles; t1 > 0; ) {
+        const int64_t t0 = std::max<int64_t>(0, t1 - (int64_t) tiles_per_chunk);
+        CUDA_CHECK(cudaMemcpyAsync(staging, data + (size_t) t0 * tile_dst_bytes, (size_t) (t1 - t0) * tile_dst_bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+        q8_skinny_unpack_kernel<<<dim3((unsigned) (t1 - t0), grid_y), 256, 0, stream>>>(
+            (const uint8_t *) staging, (const half *) scales_tmp, data + (size_t) t0 * tile_src_bytes,
+            (int) n, (int) k, (int) t0);
+        CUDA_CHECK(cudaGetLastError());
+        t1 = t0;
+    }
+    return true;
+}
+
+static bool q8_skinny_unpack_self_staged(cudaStream_t stream, ggml_tensor * t) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    const size_t tile_dst_bytes = 32 * (size_t) k;
+    const size_t scales_bytes   = (size_t) n * (size_t) k / 16;
+
+    constexpr size_t staging_max = 8ull * 1024 * 1024;
+    size_t tiles_per_chunk = staging_max / tile_dst_bytes;
+    if (tiles_per_chunk < 1) {
+        tiles_per_chunk = 1;
+    }
+    if (tiles_per_chunk > (size_t) ntiles) {
+        tiles_per_chunk = (size_t) ntiles;
+    }
+    const size_t staging_bytes = tiles_per_chunk * tile_dst_bytes;
+
+    void * staging = nullptr;
+    void * scales_tmp = nullptr;
+    if (cudaMalloc(&staging, staging_bytes) != cudaSuccess ||
+            cudaMalloc(&scales_tmp, scales_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (staging) (void) cudaFree(staging);
+        if (scales_tmp) (void) cudaFree(scales_tmp);
+        return false;
+    }
+
+    const bool ok = q8_skinny_unpack_using(stream, t, staging, staging_bytes, scales_tmp, scales_bytes);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(staging));
+    CUDA_CHECK(cudaFree(scales_tmp));
+    return ok;
+}
+
+bool ggml_cuda_q8_skinny_unpack_inplace(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    if (!t || !ggml_cuda_q8_skinny_is_repacked(t)) {
+        return true;
+    }
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    if (k < 32 || (k % 32) != 0 || (n % 32) != 0 || ntiles < 1 || !t->data) {
+        return false;
+    }
+    const size_t codes_bytes  = (size_t) n * (size_t) k;
+    const size_t scales_bytes = (size_t) n * (size_t) k / 16;
+    const size_t total_bytes  = codes_bytes + scales_bytes;
+    auto * data = static_cast<uint8_t *>(t->data);
+
+    if (ext_buf && ext_bytes >= total_bytes) {
+        const unsigned grid_y = (unsigned) std::max<int64_t>(1, ((k >> 5) + 7) / 8);
+        q8_skinny_unpack_kernel<<<dim3((unsigned) ntiles, grid_y), 256, 0, stream>>>(
+            data, reinterpret_cast<const half *>(data + codes_bytes),
+            static_cast<uint8_t *>(ext_buf), (int) n, (int) k, 0);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(data, ext_buf, total_bytes, cudaMemcpyDeviceToDevice, stream));
+    } else {
+        const size_t tile_dst_bytes = 32 * (size_t) k;
+        const size_t scales_aligned = (scales_bytes + 255) & ~size_t(255);
+        if (ext_buf && scales_aligned < ext_bytes && ext_bytes - scales_aligned >= tile_dst_bytes) {
+
+            void * scales_tmp = ext_buf;
+            void * staging    = static_cast<uint8_t *>(ext_buf) + scales_aligned;
+            const size_t staging_cap = ext_bytes - scales_aligned;
+            if (!q8_skinny_unpack_using(stream, t, staging, staging_cap, scales_tmp, scales_bytes)) {
+                return false;
+            }
+        } else {
+
+            GGML_LOG_WARN("%s: q8 layout unpack scratch too small (ext_bytes=%zu, scales=%zu, tile=%zu), using a self-allocated scratch buffer\n",
+                          t->name, ext_bytes, scales_bytes, tile_dst_bytes);
+            if (!q8_skinny_unpack_self_staged(stream, t)) {
+                return false;
+            }
+        }
+    }
+    if (sync) CUDA_CHECK(cudaStreamSynchronize(stream));
+    t->extra = nullptr;
+    return true;
 }
 
 void ggml_cuda_q8_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
@@ -1681,9 +1961,58 @@ void ggml_cuda_q8_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * 
         }
     }
 
-    for (ggml_tensor * t : candidates) {
-        ggml_cuda_q8_skinny_repack_inplace(ctx, t);
+    if (candidates.empty()) {
+        return;
     }
+    constexpr size_t staging_max = 8ull * 1024 * 1024;
+    size_t max_staging = 0;
+    size_t max_scales  = 0;
+    for (ggml_tensor * t : candidates) {
+        const size_t tile_src = 34 * (size_t) t->ne[0];
+        const size_t ntiles   = (size_t) (t->ne[1] / 32);
+        const size_t need_stg = std::min(ntiles * tile_src, std::max(staging_max, tile_src));
+        const size_t need_scl = (size_t) t->ne[1] * (size_t) t->ne[0] / 16;
+        max_staging = std::max(max_staging, need_stg);
+        max_scales  = std::max(max_scales, need_scl);
+    }
+    void * shared_staging = nullptr;
+    void * shared_scales  = nullptr;
+    if (cudaMalloc(&shared_staging, max_staging) != cudaSuccess) {
+        (void) cudaGetLastError();
+        shared_staging = nullptr;
+        max_staging = 0;
+    }
+    if (shared_staging && cudaMalloc(&shared_scales, max_scales) != cudaSuccess) {
+        (void) cudaGetLastError();
+        shared_scales = nullptr;
+        size_t small_scales = 0;
+        for (ggml_tensor * t : candidates) {
+            const size_t need_scl = (size_t) t->ne[1] * (size_t) t->ne[0] / 16;
+            if (need_scl <= 8ull * 1024 * 1024) {
+                small_scales = std::max(small_scales, need_scl);
+            }
+        }
+        max_scales = small_scales;
+        if (max_scales > 0 && cudaMalloc(&shared_scales, max_scales) != cudaSuccess) {
+            (void) cudaGetLastError();
+            shared_scales = nullptr;
+            max_scales = 0;
+        }
+    }
+    bool used_shared = false;
+    cudaStream_t stream = ctx.stream();
+    for (ggml_tensor * t : candidates) {
+        if (q8_skinny_repack_using(stream, t, shared_staging, max_staging, shared_scales, max_scales)) {
+            used_shared = true;
+        } else {
+            ggml_cuda_q8_skinny_repack_inplace(ctx, t);
+        }
+    }
+    if (used_shared) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    if (shared_staging) CUDA_CHECK(cudaFree(shared_staging));
+    if (shared_scales)  CUDA_CHECK(cudaFree(shared_scales));
 }
 
 static bool q8_skinny_mul_mat_covers(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
@@ -2071,11 +2400,21 @@ void ggml_cuda_q8_skinny_to_f16(const ggml_tensor * src0, half * dst, cudaStream
     CUDA_CHECK(cudaGetLastError());
 }
 
-#else
+#else  
 
 void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t) {
     GGML_UNUSED(ctx);
     GGML_UNUSED(t);
+}
+
+bool ggml_cuda_q8_skinny_repack_ext(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    GGML_UNUSED_VARS(t, ext_buf, ext_bytes, sync, stream);
+    return false;
+}
+
+bool ggml_cuda_q8_skinny_unpack_inplace(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    GGML_UNUSED_VARS(t, ext_buf, ext_bytes, sync, stream);
+    return true;
 }
 
 void ggml_cuda_q8_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
@@ -2154,4 +2493,4 @@ void ggml_cuda_q8_skinny_to_f16(const ggml_tensor * src0, half * dst, cudaStream
     GGML_UNUSED(stream);
 }
 
-#endif
+#endif  

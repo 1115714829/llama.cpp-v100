@@ -23,7 +23,7 @@ bool registrar() noexcept {
 
 [[maybe_unused]] const bool registered = registrar();
 
-}
+}  
 
 namespace common_admission_pin_table {
 
@@ -31,4 +31,4 @@ bool force_link() noexcept {
     return registrar() || ggml_pin_settle::table() != nullptr;
 }
 
-}
+}  

@@ -793,7 +793,6 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_V_EXPS,
 };
 
-
 enum llm_tensor_layer {
     LLM_TENSOR_LAYER_INPUT,
     LLM_TENSOR_LAYER_REPEATING,
@@ -855,7 +854,6 @@ struct LLM_TN {
         return LLM_TN_IMPL(arch, tensor, nullptr, bid, xid);
     }
 };
-
 
 struct llm_tensor_info {
     llm_tensor_layer layer;

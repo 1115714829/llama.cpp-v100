@@ -1,5 +1,3 @@
-
-
 #include "common.cuh"
 #include "cpy.cuh"
 #include "seqpar.cuh"

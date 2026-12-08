@@ -16,10 +16,6 @@ struct ggml_cuda_topk_moe_args {
     bool scale{};
 };
 
-
-
-
-
 struct ggml_cuda_topk_moe_quant {
     const float * x        = nullptr;
     void *        x_q8     = nullptr;

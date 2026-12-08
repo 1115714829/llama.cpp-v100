@@ -16,15 +16,10 @@ template <class> inline constexpr bool always_false_v = false;
 
 namespace detail {
 
-// SM70 MMA Instruction Traits and Implementations
-// SM70 supports m16n16k4 (m8n8k4 instruction at warp level) with FP16/FP32
-// accumulation
-
-// Base template for SM70 MMA implementation
 template <DataType AType, DataType BType, DataType CType, bool TransA,
           bool TransB>
 struct MmaSm70Impl {
-  // Default: unsupported configuration
+
   static constexpr bool kSupported = false;
 
   static TL_DEVICE void exec(void *, const void *, const void *, const void *) {
@@ -33,7 +28,6 @@ struct MmaSm70Impl {
   }
 };
 
-// FP16 inputs, FP16 accumulation - col.col (TransA=true, TransB=true)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
                    true, true> {
@@ -56,7 +50,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
   }
 };
 
-// FP16 inputs, FP16 accumulation - col.row (TransA=true, TransB=false)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
                    true, false> {
@@ -79,7 +72,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
   }
 };
 
-// FP16 inputs, FP16 accumulation - row.col (TransA=false, TransB=true)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
                    false, true> {
@@ -102,7 +94,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
   }
 };
 
-// FP16 inputs, FP16 accumulation - row.row (TransA=false, TransB=false)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
                    false, false> {
@@ -125,7 +116,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat16,
   }
 };
 
-// FP16 inputs, FP32 accumulation - col.col (TransA=true, TransB=true)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
                    true, true> {
@@ -151,7 +141,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
   }
 };
 
-// FP16 inputs, FP32 accumulation - col.row (TransA=true, TransB=false)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
                    true, false> {
@@ -177,7 +166,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
   }
 };
 
-// FP16 inputs, FP32 accumulation - row.col (TransA=false, TransB=true)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
                    false, true> {
@@ -203,7 +191,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
   }
 };
 
-// FP16 inputs, FP32 accumulation - row.row (TransA=false, TransB=false)
 template <>
 struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
                    false, false> {
@@ -229,7 +216,6 @@ struct MmaSm70Impl<DataType::kFloat16, DataType::kFloat16, DataType::kFloat32,
   }
 };
 
-// Helper to extract register types
 template <class Impl> struct MmaSm70ImplTraits {
   using DReg = std::remove_extent_t<typename Impl::DRegisters>;
   using AReg = std::remove_extent_t<typename Impl::ARegisters>;
@@ -242,7 +228,6 @@ template <class Impl> struct MmaSm70ImplTraits {
   static constexpr int kCRegs = std::extent_v<typename Impl::CRegisters>;
 };
 
-// Dispatcher for SM70 MMA operations
 template <DataType AType, DataType BType, DataType CType, int M, int N, int K,
           bool TransA, bool TransB>
 struct MmaSm70Dispatcher {
@@ -259,7 +244,6 @@ struct MmaSm70Dispatcher {
   }
 };
 
-// Helper to call fma with unpacked register arrays
 template <class Impl, size_t... DIdx, size_t... AIdx, size_t... BIdx,
           size_t... CIdx>
 TL_DEVICE void
@@ -284,8 +268,6 @@ TL_DEVICE void call_fma_sm70(typename MmaSm70ImplTraits<Impl>::DReg *d,
       std::make_index_sequence<MmaSm70ImplTraits<Impl>::kCRegs>{});
 }
 
-// Define dispatchers for all supported SM70 configurations
-// Note: m8n8k4 instruction computes m16n16k4 at warp level
 #define TL_DEFINE_MMA_SM70_DISPATCHER(ATypeEnum, BTypeEnum, CTypeEnum,         \
                                       TransAValue, TransBValue)                \
   template <>                                                                  \
@@ -307,13 +289,11 @@ TL_DEVICE void call_fma_sm70(typename MmaSm70ImplTraits<Impl>::DReg *d,
     }                                                                          \
   };
 
-// FP16 inputs with FP16 accumulation (all layout combinations)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat16, true, true)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat16, true, false)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat16, false, true)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat16, false, false)
 
-// FP16 inputs with FP32 accumulation (all layout combinations)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat32, true, true)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat32, true, false)
 TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat32, false, true)
@@ -321,20 +301,8 @@ TL_DEFINE_MMA_SM70_DISPATCHER(kFloat16, kFloat16, kFloat32, false, false)
 
 #undef TL_DEFINE_MMA_SM70_DISPATCHER
 
-} // namespace detail
+}  
 
-/// SM70 MMA synchronous instruction wrapper
-/// Supports m16n16k4 shape (m8n8k4 instruction at warp level) with FP16 inputs
-/// and FP16/FP32 accumulation
-///
-/// @tparam AType Input A data type (kFloat16)
-/// @tparam BType Input B data type (kFloat16)
-/// @tparam CType Accumulator/output data type (kFloat16 or kFloat32)
-/// @tparam M Matrix M dimension (16)
-/// @tparam N Matrix N dimension (16)
-/// @tparam K Matrix K dimension (4)
-/// @tparam TransA Whether A is transposed (false=row-major, true=col-major)
-/// @tparam TransB Whether B is transposed (false=row-major, true=col-major)
 template <DataType AType, DataType BType, DataType CType, int M, int N, int K,
           bool TransA, bool TransB>
 TL_DEVICE void mma_sync_sm70(
@@ -352,4 +320,4 @@ TL_DEVICE void mma_sync_sm70(
   Dispatcher::exec(c, a, b, c);
 }
 
-} // namespace tl
+}  

@@ -113,7 +113,6 @@ struct server_context {
     void set_state_callback(server_state_callback_t callback);
 };
 
-
 // forward declarations
 struct server_res_generator;
 

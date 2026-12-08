@@ -103,6 +103,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     }
     __syncthreads();
 
+    // Load weights into registers (done once, small)
     float w[d_conv] = { 0.0f };
 #pragma unroll
     for (size_t j = 0; j < d_conv; j++) {
@@ -111,6 +112,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
 
     float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
 
+    // Compute from shared memory
     for (int64_t i = 0; i < local_n_t; i++) {
         float sumf = 0.0f;
 #pragma unroll
@@ -378,21 +380,24 @@ void ggml_cuda_op_ple_broadcast(ggml_backend_cuda_context & ctx, const ggml_tens
 }
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * src0 = dst->src[0];  // conv_x
+    const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const bool fuse_bias = bias_add_node != nullptr;
     const bool fuse_silu = silu_dst != nullptr;
 
+    // bias always comes with silu.
     GGML_ASSERT(!fuse_bias || fuse_silu);
 
+    // The bias (when fused) is the non-conv operand of the ADD node.
     const struct ggml_tensor * bias = fuse_bias ? (bias_add_node->src[0] == dst ? bias_add_node->src[1] : bias_add_node->src[0]) : nullptr;
 
+    // When fusing, write to silu_dst (the node downstream references).
     const struct ggml_tensor * out = fuse_silu ? silu_dst : dst;
 
-    const int64_t nc  = src1->ne[0];
-    const int64_t nr  = src0->ne[1];
-    const int64_t n_t = out->ne[1];
-    const int64_t n_s = out->ne[2];
+    const int64_t nc  = src1->ne[0];                // d_conv
+    const int64_t nr  = src0->ne[1];                // d_inner
+    const int64_t n_t = out->ne[1];                 // tokens per sequence
+    const int64_t n_s = out->ne[2];                 // number of sequences in the batch
 
     GGML_ASSERT(out->ne[0] == nr);
     GGML_ASSERT(src0->nb[0] == sizeof(float));

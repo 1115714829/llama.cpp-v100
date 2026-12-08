@@ -51,6 +51,7 @@
 #    define llama_mmap_fseek fseeko
 #endif
 
+// TODO: consider moving to llama-impl.h if needed in more places
 #if defined(_WIN32)
 static std::string llama_format_win_err(DWORD err) {
     LPSTR buf;
@@ -64,6 +65,8 @@ static std::string llama_format_win_err(DWORD err) {
     return ret;
 }
 #endif
+
+// llama_file
 
 static size_t llama_mmap_prefetch_limit() {
     static const size_t limit = [] {
@@ -302,9 +305,9 @@ struct llama_file::impl {
 
                 if (ret == -1) {
                     if (errno == EINTR) {
-                        continue;
+                        continue;  // Interrupted by signal, retry
                     }
-
+                    // Fallback to std::fread in case the DMA controller cannot access the buffer
                     if (errno == EFAULT || errno == EINVAL) {
                         LLAMA_LOG_WARN("%s: Falling back to buffered IO due to %s\n", __func__, strerror(errno));
                         const auto curr_off = tell();
@@ -341,7 +344,7 @@ struct llama_file::impl {
                     throw std::runtime_error(format("read error: %s", strerror(errno)));
                 }
                 if (ret == 0) {
-
+                    // EOF: allow if this read was only pulling alignment padding past file end
                     off_t pos = lseek(fd, 0, SEEK_CUR);
                     if (pos != -1 && (size_t) pos == size) {
                         std::memset(reinterpret_cast<char *>(ptr) + bytes_read, 0, len - bytes_read);
@@ -361,6 +364,7 @@ struct llama_file::impl {
         off_t offset_from_alignment = offset - aligned_offset;
         size_t bytes_to_read = (offset_from_alignment + size + alignment - 1) & ~(alignment - 1);
 
+        // stage through a bounded buffer, so that a large tensor is not held in memory twice while it loads
         const size_t buffer_size = std::min<size_t>(bytes_to_read, LLAMA_DIRECT_IO_BUFFER_SIZE);
 
         void * raw_buffer = nullptr;
@@ -528,8 +532,10 @@ size_t llama_file::drop_page_cache(size_t first, size_t last) {
 #endif
 }
 
-#if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
+// llama_mmap
 
+#if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
+// merge `ranges` and return their complement within [0, limit)
 static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t limit) {
     llama_mmap::ranges res;
     std::sort(ranges.begin(), ranges.end());
@@ -574,7 +580,7 @@ struct llama_mmap::impl {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }
-
+        // MAP_POPULATE would fault in the lazy ranges too
         if (prefetch_eff && lazy_ranges.empty() && file->size() <= prefetch_max) { flags |= MAP_POPULATE; }
 #endif
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
@@ -582,6 +588,7 @@ struct llama_mmap::impl {
             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
         }
 
+        // page-aligned madvise over [beg, end), clamped to the file
         auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
             const size_t page_size = sysconf(_SC_PAGESIZE);
             beg = beg & ~(page_size - 1);
@@ -879,6 +886,8 @@ const bool llama_mmap::SUPPORTED  = true;
 const bool llama_mmap::SUPPORTED  = false;
 #endif
 
+// llama_mlock
+
 struct llama_mlock::impl {
 #ifdef _POSIX_MEMLOCK_RANGE
     static size_t lock_granularity() {
@@ -902,7 +911,8 @@ struct llama_mlock::impl {
         char* errmsg = std::strerror(errno);
         bool suggest = (errno == ENOMEM);
 #if defined(TARGET_OS_VISION) || defined(TARGET_OS_TV) || defined(_AIX) || defined(__HAIKU__)
-
+        // visionOS/tvOS/Haiku don't support RLIMIT_MEMLOCK
+        // Skip resource limit checks on these platforms
         suggest = false;
 #else
         struct rlimit lock_limit;
@@ -1072,7 +1082,7 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
     mr.resize(n_ranges);
 #if defined(_WIN32)
-
+    // prefetch the merged ranges in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
     entries.reserve(mr.size());
     for (const auto & range : mr) {
@@ -1084,7 +1094,7 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
 #else
     for (const auto & range : mr) {
-
+        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
             LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
             return;

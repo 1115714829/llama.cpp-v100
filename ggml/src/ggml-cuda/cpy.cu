@@ -1,9 +1,6 @@
 #include "cpy.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
-#if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
-#include "ggml-musa/mudnn.cuh"
-#endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
 
 typedef void (*cpy_kernel_t)(const char * cx, char * cdst);
 
@@ -252,7 +249,6 @@ struct cpy_batch_ptr_pair {
     char * dst;
 };
 
-
 struct cpy_batch_kernel_args {
     cpy_batch_ptr_pair pairs[CUDA_CPY_BATCH_MAX];
     int64_t ne;
@@ -271,8 +267,6 @@ static __global__ void cpy_scalar_batch(const cpy_batch_kernel_args args) {
 
     const cpy_batch_ptr_pair pair = args.pairs[blockIdx.y];
 
-    // determine indices i03/i13, i02/i12, i01/i11, i00/i10 as a function of index i of flattened tensor
-    // then combine those indices with the corresponding byte offsets to get the total offsets
     const int64_t i03 = i/(args.ne00 * args.ne01 * args.ne02);
     const int64_t i02 = (i - i03*args.ne00*args.ne01*args.ne02 )/ (args.ne00*args.ne01);
     const int64_t i01 = (i - i03*args.ne00*args.ne01*args.ne02  -  i02*args.ne01*args.ne00) / args.ne00;
@@ -517,14 +511,7 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
     if (src0->type == src1->type && contiguous_srcs) {
         GGML_ASSERT(ggml_nbytes(src0) == ggml_nbytes(src1));
-#if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
-        if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) {
-            CUDA_CHECK(mudnnMemcpyAsync(ctx, src1, src0));
-        } else
-#endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
-        {
-            CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
-        }
+        CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
@@ -681,7 +668,6 @@ bool ggml_cuda_cpy_batch(ggml_backend_cuda_context & ctx, const ggml_tensor * co
         return false;
     }
 
-
     const ggml_type src_type = srcs[0]->type;
     const ggml_type dst_type = dsts[0]->type;
     const bool is_f32 = src_type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F32;
@@ -689,7 +675,6 @@ bool ggml_cuda_cpy_batch(ggml_backend_cuda_context & ctx, const ggml_tensor * co
     if (!is_f32 && !is_f16) {
         return false;
     }
-
 
     const int64_t ne = ggml_nelements(srcs[0]);
     if (ne != ggml_nelements(dsts[0])) {

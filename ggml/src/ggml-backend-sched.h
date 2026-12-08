@@ -74,6 +74,7 @@ struct ggml_backend_sched_split {
 
 struct ggml_backend_sched_stage {
     int slot;
+    int allocation_lane;
     int64_t ubatch_id;
     bool in_flight;
 
@@ -85,7 +86,7 @@ struct ggml_backend_sched_stage {
     size_t                context_buffer_size;
     struct ggml_context * ctx;
 
-    std::vector<ggml_backend_event_t> * handoff_events;
+    std::vector<ggml_backend_event_t> * exchange_events;
 
     std::shared_ptr<std::atomic<int>> error;
 };
@@ -101,7 +102,7 @@ bool ggml_backend_sched_pipeline_async_reclaim();
 enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched);
 
 struct ggml_backend_sched {
-    bool is_reset;
+    bool is_reset;  
     bool is_alloc;
 
     int n_backends;
@@ -111,14 +112,14 @@ struct ggml_backend_sched {
     ggml_gallocr_t galloc;
 
     struct ggml_hash_set  hash_set;
-    int                 * hv_tensor_backend_ids;
-    struct ggml_tensor ** hv_tensor_copies;
+    int                 * hv_tensor_backend_ids;  
+    struct ggml_tensor ** hv_tensor_copies;       
 
-    int * node_backend_ids;
-    int * leaf_backend_ids;
+    int * node_backend_ids;  
+    int * leaf_backend_ids;  
 
-    int * prev_node_backend_ids;
-    int * prev_leaf_backend_ids;
+    int * prev_node_backend_ids;  
+    int * prev_leaf_backend_ids;  
 
     struct ggml_cgraph graph;
 
@@ -141,7 +142,7 @@ struct ggml_backend_sched {
     ggml_backend_buffer_t inputs_staging[GGML_SCHED_MAX_BACKENDS];
     int upload_slots;
     int upload_next[GGML_SCHED_MAX_BACKENDS];
-    ggml_backend_event_t upload_done[GGML_SCHED_MAX_BACKENDS][32];
+    ggml_backend_event_t upload_done[GGML_SCHED_MAX_BACKENDS][64];
     size_t                inputs_staging_size[GGML_SCHED_MAX_BACKENDS];
     size_t                inputs_stage_need[GGML_SCHED_MAX_BACKENDS];
     size_t                inputs_stage_reserve[GGML_SCHED_MAX_BACKENDS];
@@ -162,7 +163,7 @@ struct ggml_backend_sched {
 
     std::vector<std::unique_ptr<struct ggml_backend_sched_worker>> * workers;
 
-    std::vector<ggml_backend_event_t> * handoff_events;
+    std::vector<ggml_backend_event_t> * exchange_events;
 #endif
 
     struct ggml_context * ctx;
@@ -179,12 +180,12 @@ struct ggml_backend_sched {
 
     ggml_backend_event_t ev_inputs[GGML_SCHED_MAX_BACKENDS];
 
-    ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS];  
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
-    int prefetch_split;
-    int prefetch_backend_id;
+    int prefetch_split;       
+    int prefetch_backend_id;  
 
     int debug;
 
@@ -197,8 +198,6 @@ struct ggml_backend_sched {
     int graph_size;
     int prev_graph_size;
 
-    // used for debugging graph reallocations [GGML_SCHED_DEBUG_REALLOC]
-    // ref: https://github.com/ggml-org/llama.cpp/pull/17617
     int debug_realloc;
     int debug_graph_size;
     int debug_prev_graph_size;

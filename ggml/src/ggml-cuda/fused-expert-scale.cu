@@ -1,5 +1,3 @@
-
-
 #include "fused-expert-scale.cuh"
 #include "mmq.cuh"
 

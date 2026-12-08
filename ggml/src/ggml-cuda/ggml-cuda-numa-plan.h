@@ -340,32 +340,6 @@ static int plan(size_t n_dev, size_t n_nodes,
     return 1;
 }
 
-// The node of the two fixed pinned host allocations of a load (the mapped weights table and the
-// pinned host buffers of the context) next to the arenas of the devices, and whether they hold
-// together.
-//
-// The check is done on the placement every device keeps on the node of its PCI slot, not on the
-// measured one: the read times are a measurement, and a measurement that can not tell the
-// placements apart must not turn a machine that holds the arenas and the two fixed blocks into
-// one that does not. A machine that holds them needs no segmented placement.
-//
-//   n_dev       number of devices
-//   dev_bytes   [device] host bytes the device reads
-//   local_node  [device] node index of the PCI slot of the device, negative when the platform
-//               has no topology: the device then takes the node with the most room
-//   n_nodes     number of host NUMA nodes
-//   node_cap    [node] bytes the node may hold
-//   fixed_w     bytes of the mapped weights table, one block on one node
-//   fixed_p     bytes of the pinned host buffers of the context, one block on one node
-//   node_w      receives the node of the mapped weights table
-//   node_p      receives the node of the pinned host buffers
-//   dev_node    receives the node of every device
-//   used_out    receives the bytes the placement puts on every node (may be null)
-//
-// The mapped weights table goes on the node with the most room and the pinned host buffers on
-// the node with the most room left, the lowest index wins a tie.
-// the bytes the arenas of the devices carry on every node, when every device keeps its arena on the
-// node of its PCI slot (the placement of one node per device)
 static std::vector<int64_t> slot_occupancy(size_t n_dev, const size_t * dev_bytes,
         const int * local_node, size_t n_nodes, const int64_t * node_cap) {
     std::vector<int64_t> used(n_nodes, 0);

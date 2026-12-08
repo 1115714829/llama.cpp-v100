@@ -11,12 +11,14 @@
 
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
+// lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
 
 enum llama_fver {
@@ -28,10 +30,10 @@ enum llama_fver {
 const char * llama_file_version_name(llama_fver version);
 
 struct llama_model_loader {
-
+    // Holds information on a model weight
     struct llama_tensor_weight {
-        uint16_t  idx;
-        size_t   offs;
+        uint16_t  idx; // source file index
+        size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
 
@@ -51,8 +53,8 @@ struct llama_model_loader {
     };
 
     struct llama_tensor_weight_src {
-        uint16_t idx;
-        size_t   offs;
+        uint16_t idx;  
+        size_t   offs;  
         size_t   size;
     };
 
@@ -63,6 +65,7 @@ struct llama_model_loader {
         bool bf16_as_f16 = false;
     };
 
+    // custom comparator to sort weights more nicely by layer
     struct weight_name_comparer {
         bool operator()(const std::string & a, const std::string & b) const {
             int a_layer = -1;
@@ -81,7 +84,7 @@ struct llama_model_loader {
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
-    static const int TENSOR_READ_LAZY       = 1 << 5;
+    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
 
     static const int TENSOR_GATE_UP_INTERLEAVE = 1 << 6;
 
@@ -99,16 +102,21 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
-    bool mtp_host;
+    bool mtp_host;  
 
     bool no_expert_store = false;
 
     bool ple_host_read = false;
+    bool preserve_bf16_weights = false;
 
+    // handle TENSOR_READ_LAZY
+    // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {
-
+        // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
 
+        // decide whether this tensor is read lazily
+        // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
         bool any() const {
@@ -156,6 +164,12 @@ struct llama_model_loader {
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
 
+private:
+
+    std::deque<ggml_tensor> weight_row_slices;
+
+public:
+
     std::map<std::string, llama_tensor_merged> merged_tensors;
 
     int n_merged_sources = 0;
@@ -163,7 +177,7 @@ struct llama_model_loader {
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
     gguf_context_ptr metadata_ptr;
-    struct gguf_context * metadata;
+    struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
     std::vector<ggml_context_ptr> contexts;
@@ -189,12 +203,14 @@ struct llama_model_loader {
 
     std::vector<const ggml_tensor *> expert_tensors_by_table;
 
+    // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
             return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
         }
     };
 
+    // lazy tensors need dedicated context
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
@@ -211,6 +227,7 @@ struct llama_model_loader {
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
+    // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     std::string first_tensor_moved_name;
     std::string first_tensor_moved_type_name;
@@ -222,7 +239,7 @@ struct llama_model_loader {
         llama_model_set_tensor_data_t set_tensor_data,
         void * set_tensor_data_ud,
         const std::string & fname,
-        std::vector<std::string> & splits,
+        std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
         FILE * file,
         llama_load_mode load_mode,
         bool check_tensors,
@@ -287,28 +304,39 @@ struct llama_model_loader {
 
     bool is_type_converted(const struct ggml_tensor * tensor) const;
 
+    void split_weight_rows(const std::string & source, const std::string & first, const std::string & second,
+            int64_t columns, int64_t first_rows, int64_t second_rows);
+
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
         const LLM_TN_IMPL * tn_src_gate = nullptr, const LLM_TN_IMPL * tn_src_up = nullptr);
 
-    struct ggml_tensor * borrow_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne);
+    struct ggml_tensor * reserve_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne);
 
     void done_getting_tensors(bool partial = false) const;
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 
+    // byte range within a mapped file
     struct mapping_range {
-        size_t first;
-        size_t last;
+        size_t first; // inclusive
+        size_t last;  // exclusive
     };
 
+    // sorted, non-overlapping ranges of file 'idx' that back the tensors of 'ctx'
+    // ranges owned by other contexts are excluded, so that a buffer wrapping them won't pin
+    // data that this context never reads (lazy tensors, -cmoe tensors, ...)
     std::vector<mapping_range> get_mapping_ranges(uint32_t idx, ggml_context * ctx) const;
 
+    // release a weight's mmap pages
     void unmap_weight(const llama_tensor_weight & w) const;
 
+    // read a byte range of a weight's data
+    // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 
+    // Returns false if cancelled by progress_callback
     bool load_all_data(
             struct ggml_context * ctx,
             std::vector<ggml_backend_buffer_t> & bufs,

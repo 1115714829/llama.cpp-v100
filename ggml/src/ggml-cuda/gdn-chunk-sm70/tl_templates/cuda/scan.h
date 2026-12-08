@@ -29,8 +29,7 @@ struct ScanMaxOp {
   }
 
   template <typename T> TL_DEVICE static T identity() {
-    // cuda::std::numeric_limits covers the builtin types; cutlass extended
-    // types (half_t, bfloat16_t, fp8) fall through to cutlass's limits.
+
     if constexpr (cuda::std::numeric_limits<T>::is_specialized) {
       if constexpr (cuda::std::numeric_limits<T>::has_infinity) {
         return -cuda::std::numeric_limits<T>::infinity();
@@ -45,10 +44,6 @@ struct ScanMaxOp {
   }
 };
 
-// Out-of-range lanes are padded with the reducer's identity rather than
-// masked with per-lane bound predicates: a predicate chain inside the shuffle
-// loop (and the variable-lane carry broadcast it requires) blocks nvcc from
-// software-pipelining adjacent segments, costing ~1.5x on multi-segment lines.
 template <class Reducer, bool reverse, typename T, int SEG = 32>
 static TL_DEVICE void InclusiveScanLine(const T *__restrict__ src,
                                         T *__restrict__ dst, int extent,
@@ -189,4 +184,4 @@ template <int threads, int Axis = 0, bool reverse = false> struct CumMax2D {
   }
 };
 
-} // namespace tl
+}  

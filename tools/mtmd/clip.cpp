@@ -143,7 +143,6 @@ static void clip_image_convert_f32_to_u8(const clip_image_f32& src, clip_image_u
 }
 #endif
 
-
 struct clip_ctx {
     clip_model model;
 
@@ -161,7 +160,6 @@ struct clip_ctx {
 
     int n_gpu_backends = 0;
     std::vector<int> layer_device;
-
 
     int max_nodes = 8192;
     ggml_backend_sched_ptr sched;
@@ -1315,7 +1313,6 @@ struct clip_model_loader {
         }
         model.modality = modality;
 
-
         // projector type
         std::string proj_type;
         {
@@ -2247,7 +2244,6 @@ struct clip_model_loader {
 
         const int n_devices = ctx_clip.n_gpu_backends > 0 ? ctx_clip.n_gpu_backends : 1;
 
-
         auto is_output_side = [](const std::string & name) {
             return strncmp(name.c_str(), "mm.", 3) == 0
                 || name.find("post_ln")        != std::string::npos
@@ -2259,7 +2255,6 @@ struct clip_model_loader {
         };
 
         const std::string blk_prefix = std::string(prefix) + ".blk.";
-
 
         ctx_clip.layer_device.assign(hparams.n_layer, 0);
         if (n_devices > 1) {
@@ -2285,8 +2280,6 @@ struct clip_model_loader {
             for (size_t b : layer_bytes) {
                 total_bytes += b;
             }
-
-
 
             std::vector<double> target(n_devices, (double) total_bytes / n_devices);
             {
@@ -2332,7 +2325,6 @@ struct clip_model_loader {
                     const double stay = fabs((double) dev_bytes[dev] - target[dev]);
                     const double cont = fabs((double) (dev_bytes[dev] + layer_bytes[il]) - target[dev]);
 
-
                     if (cont > stay || layers_left <= devs_after) {
                         dev++;
                     }
@@ -2361,8 +2353,6 @@ struct clip_model_loader {
             }
         }
 
-
-
         auto tensor_device = [&](const std::string & name) {
             if (n_devices <= 1) {
                 return 0;
@@ -2381,7 +2371,6 @@ struct clip_model_loader {
             const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
             tensor_offset[name] = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
         }
-
 
         {
             std::vector<size_t> n_tensors_per_dev(ctx_clip.ctx_data.size(), 0);
@@ -2605,7 +2594,6 @@ struct clip_model_loader {
                 }
             }
         }
-
 
         switch (model.proj_type) {
             case PROJECTOR_TYPE_MLP:
@@ -3906,7 +3894,6 @@ struct clip_model_loader {
                 total_data_size += ggml_nbytes(t.first);
             }
 
-
             ctx_clip.bufs.clear();
             for (size_t dev = 0; dev < ctx_clip.ctx_data.size(); ++dev) {
                 ggml_backend_buffer_t buf_dev = nullptr;
@@ -3960,7 +3947,6 @@ struct clip_model_loader {
 
     struct support_info_op {
         ggml_tensor * op;
-
 
         bool is_accel = true;
     };
@@ -4105,7 +4091,6 @@ struct clip_model_loader {
             /*.fattn_op = */ nullptr,
             /*.ops      = */ {},
         };
-
 
         const int n_backends_to_check = ctx_clip.n_gpu_backends > 0 ? ctx_clip.n_gpu_backends : 1;
         for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
@@ -4805,7 +4790,6 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     const int n_pos = num_patches + (model.class_embedding ? 1 : 0);
     const int pos_w = image_size_width  / patch_size;
     const int pos_h = image_size_height / patch_size;
-
 
     auto get_inp_tensor = [&gf](const char * name) {
         ggml_tensor * inp = ggml_graph_get_tensor(gf, name);

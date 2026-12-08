@@ -1,14 +1,21 @@
-// Portions from 1Cat-vLLM, v100-skinny and haohervchb/sglang-V100; see licenses/LICENSE-1Cat-vLLM and licenses/LICENSE-v100-skinny.
+// Q8_0 skinny GEMM for sm_70 (Volta).
+//
+// Adapted from 1Cat-vLLM csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu (Apache-2.0). The QPN8
+// execution layout is derived from dnv2003/v100-skinny (MIT) and its block-scale adaptation
+// in haohervchb/sglang-V100. See licenses/LICENSE-v100-skinny in the repository root.
 
 #pragma once
 
 #include "common.cuh"
 
+bool ggml_cuda_q8_skinny_extract_rows(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * ids);
 bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t);
 bool ggml_cuda_q8_skinny_is_repacked(const ggml_tensor * t);
 
 void ggml_cuda_q8_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph);
 void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t);
+bool ggml_cuda_q8_skinny_repack_ext(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync = true, cudaStream_t stream = cudaStreamPerThread);
+bool ggml_cuda_q8_skinny_unpack_inplace(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync = true, cudaStream_t stream = cudaStreamPerThread);
 
 bool ggml_cuda_q8_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                  const half * input_f16 = nullptr);

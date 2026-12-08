@@ -6,6 +6,7 @@
 #include <vector>
 #include <cstdio>
 
+// staging buffer size for direct I/O reads, 64MB works well for NVMe drives
 #define LLAMA_DIRECT_IO_BUFFER_SIZE (64 * 1024 * 1024)
 
 struct llama_file;
@@ -28,7 +29,7 @@ struct llama_file {
 
     std::shared_ptr<ggml_safe_io::reader> read_gate() const;
 
-    int file_id() const;
+    int file_id() const; // fileno overload
 
     void seek(size_t offset, int whence) const;
 
@@ -50,7 +51,7 @@ private:
 };
 
 struct llama_mmap {
-
+    // list of [first, last) byte ranges within a file
     using ranges = std::vector<std::pair<size_t, size_t>>;
 
     llama_mmap(const llama_mmap &) = delete;
@@ -97,6 +98,7 @@ struct llama_memory_range {
 
 using llama_memory_ranges = std::vector<llama_memory_range>;
 
+// Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
 
 size_t llama_path_max();

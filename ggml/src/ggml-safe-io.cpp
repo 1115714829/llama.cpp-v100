@@ -32,12 +32,12 @@ namespace authority {
 namespace {
 std::mutex register_mutex;
 const ops * signed_table = nullptr;
-}
+}  
 
 bool authority_register(const ops * table) noexcept {
     if (!table || !table->acquire || !table->release) { return false; }
     std::lock_guard<std::mutex> guard(register_mutex);
-    if (signed_table) { return false; }
+    if (signed_table) { return false; }  
     signed_table = table;
     return true;
 }
@@ -46,7 +46,7 @@ const ops * authority_table() noexcept {
     std::lock_guard<std::mutex> guard(register_mutex);
     return signed_table;
 }
-}
+}  
 
 namespace {
 bool rounded(uint64_t bytes, uint64_t page, uint64_t & out) noexcept {
@@ -177,7 +177,7 @@ void temp_basename(char * dst, const char * target, const unsigned char * random
     *dst = 0;
 }
 #endif
-}
+}  
 
 writer::writer() noexcept :
 #ifdef GGML_SAFE_IO_WRITER_TEST
@@ -656,7 +656,7 @@ uint64_t writer::authority_bytes() const noexcept {
 
 status writer::finish() noexcept { return finish_impl(false); }
 status writer::finish_pack() noexcept { return finish_impl(true); }
-bool writer::handoff_pack_lock(reader & target) noexcept {
+bool writer::shared_cell(reader & target) noexcept {
 #if defined(__linux__)
     if (!s_.published || !s_.durability_confirmed || s_.cleanup_errno || lock_ < 0 ||
             !target.active_ || target.pack_name_lock_ >= 0 || target.file_dev_ != temp_dev_ ||
@@ -765,6 +765,7 @@ reader::~reader() noexcept {
 status reader::result() const noexcept { return s_; }
 int reader::fd() const noexcept { return fd_; }
 size_t reader::alignment() const noexcept { return alignment_; }
+bool reader::is_direct() const noexcept { return direct_; }
 uint64_t reader::size() const noexcept { return size_; }
 bool reader::qualified() const noexcept { return active_ || authority_token_ != 0; }
 
@@ -875,24 +876,15 @@ bool reader::matches_path(const char * path, int held_fd) noexcept {
     (void) held_fd;
     return false;
 #endif
-}
-
-static void trace_read(const char * what, const char * path, uint64_t bytes) noexcept {
-    const char * on = std::getenv("GGML_SAFE_IO_TRACE");
-    if (!on || !*on || *on == '0') { return; }
-    std::fprintf(stderr, "safeio reader %s path=%s bytes=%llu\n", what, path ? path : "(null)",
-                 static_cast<unsigned long long>(bytes));
-}
-
-status reader::open(const char * path, uint64_t resident_bound, bool direct) noexcept {
+}status reader::open(const char * path, uint64_t resident_bound, bool direct) noexcept {
     return open_impl(path, resident_bound, direct, 0);
 }
-status reader::open_pack(const char * path, uint64_t length, uint64_t token, bool writer_handoff) noexcept {
+status reader::open_pack(const char * path, uint64_t length, uint64_t token, bool writer_exchange, uint64_t direct_extent) noexcept {
     if (!path || !length || !token || active_ || fd_ >= 0 || authority_token_ || pack_name_lock_ >= 0) {
         return fail(error::invalid_argument, stage::authorization);
     }
 #if defined(__linux__)
-    if (!writer_handoff) {
+    if (!writer_exchange) {
         const char * slash = std::strrchr(path, '/');
         const char * base = slash ? slash + 1 : path;
         char dir[4096];
@@ -920,9 +912,9 @@ status reader::open_pack(const char * path, uint64_t length, uint64_t token, boo
         if (!ok) { return fail(error::unsafe_path, stage::lock_acquired); }
     }
 #else
-    (void) writer_handoff;
+    (void) writer_exchange;
 #endif
-    const auto result = open_impl(path, length, false, token);
+    const auto result = open_impl(path, length, direct_extent != 0, token, false, direct_extent);
     if (result.code != error::none) { release_resources(); }
     return result;
 }
@@ -933,7 +925,7 @@ status reader::open_manifest(const char * path, uint64_t bound, uint64_t token) 
     return open_impl(path, bound, false, token, true);
 }
 
-status reader::open_impl(const char * path, uint64_t resident_bound, bool direct, uint64_t reserved, bool manifest) noexcept {
+status reader::open_impl(const char * path, uint64_t resident_bound, bool direct, uint64_t reserved, bool manifest, uint64_t direct_extent) noexcept {
 #if defined(__linux__)
     if (active_ || fd_ >= 0 || authority_token_) { return fail(error::invalid_state, stage::open); }
     s_ = {error::none, stage::idle, 0, 0, 0, 0, false, false};
@@ -968,7 +960,11 @@ status reader::open_impl(const char * path, uint64_t resident_bound, bool direct
         if (bound < footprint) { footprint = bound; }
     }
     uint64_t usable = 0;
-    if (reserved && ((manifest ? real > resident_bound : real != resident_bound) || !table->claim_batch ||
+
+    if (direct_extent && (static_cast<uint64_t>(pre.st_size) != direct_extent || !resident_bound || resident_bound > direct_extent)) { return fail(error::length_mismatch, stage::identity); }
+    const bool bound_is_residency = manifest || !direct;
+    if (reserved && ((manifest ? real > resident_bound : (bound_is_residency && real != resident_bound)) ||
+            !table->claim_batch ||
             !table->claim_batch(reserved, footprint, manifest ? authority::ops::batch_use::manifest_read : authority::ops::batch_use::pack_pin))) {
         return fail(error::authority_refused, stage::authorization);
     }
@@ -987,7 +983,7 @@ status reader::open_impl(const char * path, uint64_t resident_bound, bool direct
     int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
     if (direct) { flags |= O_DIRECT; }
     fd_ = ::open(path_, flags, 0);
-    if (fd_ < 0 && direct && (errno == EINVAL || errno == EOPNOTSUPP)) {
+    if (fd_ < 0 && direct && !direct_extent && (errno == EINVAL || errno == EOPNOTSUPP)) {
 
         direct = false;
         fd_ = ::open(path_, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
@@ -1030,11 +1026,9 @@ status reader::open_impl(const char * path, uint64_t resident_bound, bool direct
 
     s_.written = 0;
     s_.where = stage::complete;
-    trace_read("admitted", path_, footprint);
-    if (footprint != real) { trace_read("bounded-demand", path_, real); }
     return s_;
 #else
-    (void) path; (void) resident_bound; (void) direct; (void) reserved; (void) manifest;
+    (void) path; (void) resident_bound; (void) direct; (void) reserved; (void) manifest; (void) direct_extent;
     return fail(error::unsupported, stage::open);
 #endif
 }
@@ -1043,7 +1037,7 @@ status reader::reopen_buffered() noexcept {
 #if defined(__linux__)
     if (s_.code != error::none) { return s_; }
     if (!active_) { return fail(error::invalid_state, stage::open); }
-    if (alignment_ == 1 && fd_ >= 0) { return s_; }
+    if (alignment_ == 1 && fd_ >= 0) { return s_; }    
     if (!fd_owned_) { return fail(error::invalid_state, stage::open); }
 
     const int again = ::open(path_, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -1069,7 +1063,6 @@ status reader::reopen_buffered() noexcept {
     fd_owned_ = true;
     direct_ = false;
     alignment_ = 1;
-    trace_read("buffered", path_, size_);
     return s_;
 #else
     return fail(error::unsupported, stage::open);
@@ -1150,4 +1143,4 @@ status testing::access::begin(writer & w, const char * directory, const char * b
 bool testing::access::rounded_pages(uint64_t n, uint64_t p, uint64_t & out) noexcept { return rounded(n, p, out); }
 #endif
 
-}
+}  

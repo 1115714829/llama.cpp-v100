@@ -1138,7 +1138,6 @@ void llama_batch_free(struct llama_batch batch) {
     if (batch.logits)   free(batch.logits);
 }
 
-
 // llama_batch_ext
 
 size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams) {
@@ -1151,8 +1150,6 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
 
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, bool h_nextn_sink_ok, const llama_hparams & hparams) {
     if (ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-
-
 
         if (h_nextn_sink_ok) {
             return 0;

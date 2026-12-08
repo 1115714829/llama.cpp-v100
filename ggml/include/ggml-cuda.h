@@ -33,11 +33,7 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
 
-
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(int device);
-
-
-
 
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_mapped_weights_buffer_type(int device);
 

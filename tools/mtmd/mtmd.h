@@ -98,7 +98,6 @@ struct mtmd_context_params {
     bool use_gpu;
     ggml_backend_dev_t device;
 
-
     const ggml_backend_dev_t * devices;
     int32_t n_devices;
     bool print_timings;
@@ -260,7 +259,6 @@ MTMD_API int32_t            mtmd_input_chunk_save(const mtmd_input_chunk * chunk
 // returns nullptr on failure
 MTMD_API mtmd_input_chunk * mtmd_input_chunk_load(const char * buf, size_t len);
 
-
 // mtmd_image_tokens
 //
 // the instance will be constructed via mtmd_tokenize()
@@ -335,7 +333,6 @@ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
 MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
 
-
 // batch encoding API
 // chunks are not owned by the batch, they will not be freed by mtmd_batch_free()
 // batch is valid for a given context, cannot be shared across contexts
@@ -353,7 +350,6 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
-
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.
@@ -384,7 +380,6 @@ struct mtmd_gen_audio_info {
 };
 
 MTMD_API struct mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx);
-
 
 enum mtmd_gen_process_type {
     MTMD_GEN_PROCESS_TYPE_GEN_CODE, // h_state to semantic (codes, mel-spectrogram, etc.)

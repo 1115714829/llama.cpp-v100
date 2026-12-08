@@ -1,8 +1,27 @@
-// Portions from Strata and its AC922 fork; Copyright (c) 2026 Niko1221 and the Strata contributors (MIT); see licenses/LICENSE-strata.
 #include "common.cuh"
 #include "mmid.cuh"
 
 #include <algorithm>
+
+// ---------------------------------------------------------------------------------------------
+// M3 device-side grouping of the (token, slot) pairs, adapted from Strata-AC922
+// src/prefill/moe_fused.cu (MIT license, refs/strata-ac922): its count_kernel / block_excl_sum /
+// scan_kernel / place_kernel.
+//
+// ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact
+// src1 tensor sorted by expert; ids_dst describes the same mapping for the dst tensor; the range
+// of the ith expert in the compact src1 tensor is expert_bounds[i:i+1]. The experts of the compact
+// layout are the local expert numbers of this device: an id whose local number (lut, see
+// ggml_cuda_expert_lut) is e belongs to expert e, the ids of the other devices map to -1 and are
+// left out of every count. The compact ranges are ordered by local number, which is the order of
+// the weight slice and of the expert store tables.
+//
+// The whole grouping is three passes over the pairs (count, place) plus one block that scans the
+// counts, so its cost follows the number of pairs instead of the number of experts times the pairs.
+// The rows of one expert come out in no fixed order; every consumer addresses a compact row
+// through ids_src1 and ids_dst, and each compact row is one (token, slot) output element, so no
+// output depends on that order (the property Strata's group() also relies on).
+// ---------------------------------------------------------------------------------------------
 
 static __global__ void mmids_count_kernel(
         const int32_t * __restrict__ ids, const int n_pairs, const ggml_cuda_expert_lut lut,
@@ -37,7 +56,7 @@ static __device__ __forceinline__ int mmids_block_excl_sum(int v, int * total, i
     __syncthreads();
     const int r = x - v + (w > 0 ? sh[w - 1] : 0);
     *total = sh[nw - 1];
-    __syncthreads();
+    __syncthreads();    
     return r;
 }
 
@@ -81,7 +100,7 @@ static __global__ void mmids_place_kernel(
 
     const int c = atomicAdd(&fill[e], 1);
     ids_dst[c] = p;
-
+    // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
     if (write_inverse) {
         ids_src1[p] = c;
     } else {
@@ -141,7 +160,7 @@ static __global__ void mmids_tile_spec_kernel(
     const int col_high_expert = bounds[expert + 1];
     const int width = col_high_expert - col_low_expert;
     if (width <= 0) {
-        return;
+        return;  
     }
 
     const int n_pieces = (width + tile_width - 1) / tile_width;
@@ -150,7 +169,7 @@ static __global__ void mmids_tile_spec_kernel(
     int col_low = col_low_expert;
     for (int p = 0; p < n_pieces; ++p) {
         const int col_high = min(col_low + tile_width, col_high_expert);
-        tile_spec[base + p] = {expert, col_low, col_high,               0};
+        tile_spec[base + p] = {expert, col_low, col_high,   0};
         col_low = col_high;
     }
 }

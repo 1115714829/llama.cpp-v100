@@ -850,7 +850,6 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             GGML_ASSERT(t_embd_src->ne[0] == n_embd_inp);
             GGML_ASSERT((int64_t) n_tokens <= t_embd_src->ne[1]);
 
-
             inp_target = ggml_view_2d(ctx0, t_embd_src, n_embd_inp, n_tokens, t_embd_src->nb[1], 0);
             cb(inp_target, "inp_target_features", -1);
         } else {
@@ -1144,7 +1143,6 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
             GGML_ASSERT(t_embd_src->type == GGML_TYPE_F32);
             GGML_ASSERT(t_embd_src->ne[0] == n_embd_inp);
             GGML_ASSERT((int64_t) n_tokens <= t_embd_src->ne[1]);
-
 
             inp_target = ggml_view_2d(ctx0, t_embd_src, n_embd_inp, n_tokens, t_embd_src->nb[1], 0);
             cb(inp_target, "inp_target_features", -1);

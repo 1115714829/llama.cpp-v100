@@ -226,8 +226,6 @@ public:
 
     llama_tokens get_text_tokens() const;
 
-
-
     const llama_tokens * text_tokens_or_null() const;
 
     std::vector<char> serialize() const;
@@ -259,7 +257,6 @@ public:
 
     server_tokens clone() const;
 };
-
 
 //
 // tokenizer and input processing utils

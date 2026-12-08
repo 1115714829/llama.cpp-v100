@@ -195,7 +195,6 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_1(
 
         int v;
 
-
         ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_1[ib].qs + sizeof(int)*iqs4);
         v = (v >> shift) & 0x0F0F0F0F;
         const int u = Q_q8[k_KQ_0/nthreads];
@@ -418,7 +417,6 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
     int q;
     static_assert(ne == 2 || ne == 4, "bad ne");
 
-
     ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
 #if defined(GGML_USE_HIP)
     // Keep this VMEM read close to its packed-byte dequantization. Hoisting it too far
@@ -430,8 +428,6 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
 
 #ifdef FP16_AVAILABLE
     if constexpr (std::is_same_v<T, half>) {
-
-
 
         const half2 d = __half2half2(x[ib].d);
         const unsigned bias_bits = 0x64086408u;
@@ -469,7 +465,6 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * __restrict
 
     int q;
     static_assert(ne == 2 || ne == 4, "bad ne");
-
 
     ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
     q >>= 4*shift;

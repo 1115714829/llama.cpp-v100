@@ -64,7 +64,6 @@ static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t
     }
 }
 
-
 static __global__ void pad_f32_flat(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
                                     const int lp0, const int rp0, const int lp1, const int rp1,
                                     const int lp2, const int rp2, const int lp3, const int rp3,
@@ -101,7 +100,7 @@ static __global__ void pad_f32_flat(const float * src, size_t s00, size_t s01, s
             dst[dst_idx] = 0.0f;
         }
     }
-    // circular means on a torus, so x and y wrap around
+
     else {
         const int64_t ne00 = ne0 - lp0 - rp0;
         const int64_t ne01 = ne1 - lp1 - rp1;
@@ -118,7 +117,6 @@ static __global__ void pad_f32_flat(const float * src, size_t s00, size_t s01, s
         dst[dst_idx] = src[src_idx];
     }
 }
-
 
 static void pad_f32_cuda(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
     const int lp0, const int rp0, const int lp1, const int rp1,

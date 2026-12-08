@@ -6,6 +6,7 @@
 #include "common.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-ext.h"
 
 #include "fit.h"
 #include "log.h"
@@ -63,7 +64,7 @@
 #endif
 
 #if defined(_MSC_VER)
-#pragma warning(disable: 4244 4267)
+#pragma warning(disable: 4244 4267) // possible loss of data
 #endif
 
 common_time_meas::common_time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
@@ -73,6 +74,10 @@ common_time_meas::~common_time_meas() {
         t_acc += ggml_time_us() - t_start_us;
     }
 }
+
+//
+// CPU utils
+//
 
 int32_t common_cpu_get_num_physical_cores() {
 #if defined(_AIX)
@@ -85,13 +90,13 @@ int32_t common_cpu_get_num_physical_cores() {
         return static_cast<int32_t>(logical_cpus);
     }
 #elif defined(__linux__)
-
+    // enumerate the set of thread siblings, num entries is num cores
     std::unordered_set<std::string> siblings;
     for (uint32_t cpu=0; cpu < UINT32_MAX; ++cpu) {
         std::ifstream thread_siblings("/sys/devices/system/cpu/cpu"
             + std::to_string(cpu) + "/topology/thread_siblings");
         if (!thread_siblings.is_open()) {
-            break;
+            break; // no more cpus
         }
         std::string line;
         if (std::getline(thread_siblings, line)) {
@@ -112,8 +117,8 @@ int32_t common_cpu_get_num_physical_cores() {
     if (result == 0) {
         return num_physical_cores;
     }
-#elif defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
-
+#elif defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
+    // TODO: windows + arm64 + mingw64
     unsigned int n_threads_win = std::thread::hardware_concurrency();
     unsigned int default_threads = n_threads_win > 0 ? (n_threads_win <= 4 ? n_threads_win : n_threads_win / 2) : 4;
 
@@ -185,16 +190,19 @@ static int cpu_count_math_cpus(int n_cpu) {
             return -1;
         }
         if (is_running_on_efficiency_core()) {
-            continue;
+            continue; // efficiency cores harm lockstep threading
         }
-        ++cpu;
+        ++cpu; // hyperthreading isn't useful for linear algebra
         ++result;
     }
     return result;
 }
 
-#endif
+#endif // __x86_64__ && __linux__
 
+/**
+ * Returns number of CPUs on system that are useful for math.
+ */
 int32_t common_cpu_get_num_math() {
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -223,6 +231,8 @@ int32_t common_cpu_get_num_math() {
     return common_cpu_get_num_physical_cores();
 }
 
+// Helper for setting process priority
+
 #if defined(_WIN32)
 
 bool set_process_priority(enum ggml_sched_priority prio) {
@@ -247,7 +257,7 @@ bool set_process_priority(enum ggml_sched_priority prio) {
     return true;
 }
 
-#else
+#else // MacOS and POSIX
 #include <sys/types.h>
 #include <sys/resource.h>
 
@@ -274,11 +284,15 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 
 #endif
 
+//
+// CLI argument parsing
+//
+
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model) {
     int32_t n_set = 0;
 
     if (cpuparams.n_threads < 0) {
-
+        // Assuming everything about cpuparams is invalid
         if (role_model != nullptr) {
             cpuparams = *role_model;
         } else {
@@ -293,7 +307,7 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     }
 
     if (n_set && n_set < cpuparams.n_threads) {
-
+        // Not enough set bits, may experience performance issues.
         COM_WRN("Not enough set bits in CPU mask (%d) to satisfy requested thread count: %d\n", n_set, cpuparams.n_threads);
     }
 }
@@ -336,7 +350,7 @@ bool parse_cpu_range(const std::string & range, bool (&boolmask)[GGML_MAX_N_THRE
 }
 
 bool parse_cpu_mask(const std::string & mask, bool (&boolmask)[GGML_MAX_N_THREADS]) {
-
+    // Discard potential 0x prefix
     size_t start_i = 0;
     if (mask.length() >= 2 && mask.substr(0, 2) == "0x") {
         start_i = 2;
@@ -394,6 +408,7 @@ void common_params_print_info(const common_params & params, bool print_devices) 
     const int verbosity = common_log_get_verbosity_thold();
     COM_INF("%s: verbosity = %d (adjust with the `-lv N` CLI arg)\n", __func__, verbosity);
 
+    // device enumeration creates a primary context on CUDA backends, skip it when the caller does not own any device
     if (print_devices && verbosity >= LOG_LEVEL_TRACE) {
         COM_TRC("%s", "device_info:\n");
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -413,8 +428,8 @@ std::string common_params_get_system_info(const common_params & params) {
     if (params.cpuparams_batch.n_threads != -1) {
         os << " (n_threads_batch = " << params.cpuparams_batch.n_threads << ")";
     }
-#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
-
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
+    // TODO: windows + arm64 + mingw64
     DWORD logicalProcessorCount = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     os << " / " << logicalProcessorCount << " | " << llama_print_system_info();
 #else
@@ -423,6 +438,10 @@ std::string common_params_get_system_info(const common_params & params) {
 
     return os.str();
 }
+
+//
+// String utils
+//
 
 std::string string_format(const char * fmt, ...) {
     va_list ap;
@@ -612,7 +631,7 @@ void string_process_escapes(std::string & input) {
                 case '\"': input[output_idx++] = '\"'; break;
                 case '\\': input[output_idx++] = '\\'; break;
                 case 'x':
-
+                    // Handle \x12, etc
                     if (input_idx + 2 < input_len) {
                         const char x[3] = { input[input_idx + 1], input[input_idx + 2], 0 };
                         char *err_p = nullptr;
@@ -690,6 +709,7 @@ static inline bool glob_class_match(const char c, const char * pattern, const ch
         class_start++;
     }
 
+    // If first character after negation is ']' or '-', treat it as literal
     if (*class_start == ']' || *class_start == '-') {
         if (class_start < class_end && *class_start == c) {
             return !negated;
@@ -720,6 +740,7 @@ static inline bool glob_class_match(const char c, const char * pattern, const ch
     return negated ? !matched : matched;
 }
 
+// simple glob: * matches non-/ chars, ** matches anything including /, [] matches character class
 static inline bool glob_match(const char * pattern, const char * str) {
     if (*pattern == '\0') {
         return *str == '\0';
@@ -742,7 +763,7 @@ static inline bool glob_match(const char * pattern, const char * str) {
     }
     if (*pattern == '[') {
         const char * class_end = pattern + 1;
-
+        // If first character after '[' is ']' or '-', treat it as literal
         if (*class_end == ']' || *class_end == '-') {
             class_end++;
         }
@@ -770,13 +791,21 @@ bool glob_match(const std::string & pattern, const std::string & str) {
     return glob_match(pattern.c_str(), str.c_str());
 }
 
+//
+// Filesystem utils
+//
+
+// Validate if a filename is safe to use
+// To validate a full path, split the path by the OS-specific path separator, and validate each part with this function
 bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
     if (!filename.length()) {
-
+        // Empty filename invalid
         return false;
     }
     if (filename.length() > 255) {
-
+        // Limit at common largest possible filename on Linux filesystems
+        // to avoid unnecessary further validation
+        // (On systems with smaller limits it will be caught by the OS)
         return false;
     }
 
@@ -795,35 +824,46 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
             return false;
         }
 
-        if (c <= 0x1F
-            || c == 0x7F
-            || (c >= 0x80 && c <= 0x9F)
-            || c == 0xFF0E
-            || c == 0x2215
-            || c == 0x2216
-            || (c >= 0xD800 && c <= 0xDFFF)
-            || c > 0x10FFFF
-            || c == 0xFFFD
-            || c == 0xFEFF
-            || c == ':' || c == '*'
+        // Check for forbidden codepoints:
+        // - Control characters
+        // - Unicode equivalents of illegal characters
+        // - UTF-16 surrogate pairs
+        // - UTF-8 replacement character
+        // - Byte order mark (BOM)
+        // - Illegal characters: / \ : * ? " < > |
+        if (c <= 0x1F // Control characters (C0)
+            || c == 0x7F // Control characters (DEL)
+            || (c >= 0x80 && c <= 0x9F) // Control characters (C1)
+            || c == 0xFF0E // Fullwidth Full Stop (period equivalent)
+            || c == 0x2215 // Division Slash (forward slash equivalent)
+            || c == 0x2216 // Set Minus (backslash equivalent)
+            || (c >= 0xD800 && c <= 0xDFFF) // UTF-16 surrogate pairs
+            || c > 0x10FFFF // Max Unicode limit
+            || c == 0xFFFD // Replacement Character (UTF-8)
+            || c == 0xFEFF // Byte Order Mark (BOM)
+            || c == ':' || c == '*' // Illegal characters
             || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
             return false;
         }
         if (!allow_subdirs && (c == '/' || c == '\\')) {
-
+            // Subdirectories not allowed, reject path separators
             return false;
         }
         offset += result.bytes_consumed;
     }
 
+    // Reject any leading or trailing ' ', or any trailing '.', these are stripped on Windows and will cause a different filename
+    // Unicode and other whitespace is not affected, only 0x20 space
     if (filename.front() == ' ' || filename.back() == ' ' || filename.back() == '.') {
         return false;
     }
 
+    // Reject any ".." (currently stricter than necessary, it should be fine to just check for == ".." instead)
     if (filename.find("..") != std::string::npos) {
         return false;
     }
 
+    // Reject "."
     if (filename == ".") {
         return false;
     }
@@ -869,6 +909,7 @@ std::string wstring_to_utf8(const std::wstring & str) {
 }
 #endif
 
+// returns the path as a UTF-8 string, preserving its separators
 std::string fs_path_to_utf8(const std::filesystem::path & path) {
     const auto value = path.u8string();
     return std::string(value.begin(), value.end());
@@ -992,6 +1033,10 @@ std::filesystem::path fs_get_cache_file(const std::string & filename) {
     return cache_directory / std::filesystem::u8path(filename);
 }
 
+//
+// TTY utils
+//
+
 bool common_is_tty(FILE * file) {
 #if defined(_WIN32)
     return _isatty(_fileno(file));
@@ -1008,18 +1053,21 @@ bool tty_can_use_colors() {
         }
     }
 
+    // Check TERM environment variable
     if (const char * term = std::getenv("TERM")) {
         if (std::strcmp(term, "dumb") == 0) {
             return false;
         }
     }
 
+    // Check if stdout and stderr are connected to a terminal
+    // We check both because log messages can go to either
     return common_is_tty(stdout) || common_is_tty(stderr);
 }
 
 bool tty_enable_ansi() {
 #if defined(_WIN32)
-
+    // a Windows console renders ANSI sequences only in virtual terminal mode, pipes and files take them as is
     for (DWORD id : { STD_OUTPUT_HANDLE, STD_ERROR_HANDLE }) {
         HANDLE h    = GetStdHandle(id);
         DWORD  mode = 0;
@@ -1031,6 +1079,11 @@ bool tty_enable_ansi() {
     return true;
 }
 
+//
+// Model utils
+//
+
+// TODO: move to common/sampling
 static void common_init_sampler_from_model(
     const llama_model * model,
     common_params_sampling & sparams) {
@@ -1067,6 +1120,7 @@ static void common_init_sampler_from_model(
         }
     };
 
+    // Sampling sequence
     if (!(config & common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS)) {
         char buf[512] = {0};
         if (llama_model_meta_val_str(model, llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_SEQUENCE), buf, sizeof(buf)) > 0) {
@@ -1094,8 +1148,11 @@ struct common_init_result::impl {
     impl() = default;
     ~impl() = default;
 
+    // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
+
     common_threadpools threadpools;
 
+    std::unique_ptr<llama_current_index> full_index;
     llama_model_ptr   model;
     llama_context_ptr context;
 
@@ -1117,7 +1174,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
     { COMMON_DECISION_TYPE_VLLM_D3,        "vllm-d3"        },
     { COMMON_DECISION_TYPE_LFM2_D1,        "lfm2-d1"       },
     { COMMON_DECISION_TYPE_LFM2_D1_OMNI,   "lfm2-d1-omni"  },
-
+    // for future models, ALWAYS add org name prefix to avoid name collisions, e.g. "orgname-modelname"
 };
 
 static common_decision_type common_decision_type_from_string(const std::string & str) {
@@ -1145,18 +1202,18 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 
     struct gguf_init_params gguf_params = {
-                          true,
-                          nullptr,
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
     };
 
     gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
     if (!gguf_ctx) {
-        return info;
+        return info; // missing or unreadable file
     }
 
     const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
     if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
-        return info;
+        return info; // no architecture in the metadata
     }
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
     if (arch.empty()) {
@@ -1170,12 +1227,444 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         info.decision_type = common_decision_type_from_string(gguf_get_val_str(gguf_ctx.get(), type_id));
     }
 
+    // same key and type as the model loader
     const int64_t ctx_id = gguf_find_key(gguf_ctx.get(), (arch + ".context_length").c_str());
     if (ctx_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), ctx_id) == GGUF_TYPE_UINT32) {
         info.n_ctx_train = gguf_get_val_u32(gguf_ctx.get(), ctx_id);
     }
 
     return info;
+}
+
+using common_device_ranges = std::vector<std::vector<ggml_backend_dev_t>>;
+
+struct common_device_table {
+    std::vector<ggml_backend_dev_t> & ordered;
+    const std::vector<unsigned> & extents;
+    llama_split_mode wire_mode;
+    int32_t width[2];
+};
+
+static common_device_table common_device_table_for(common_params & p) {
+    return {p.devices, p.base_item, llama_encode_device_mode(p.split_mode, p.base_item.size()),
+            {p.group_width[0], p.group_width[1]}};
+}
+
+static llama_model_params common_project_model(common_params & params, const common_device_table & table);
+
+static bool common_read_model_bounds(const common_params & params, int32_t & block_count) {
+    if (!params.fit_params || params.n_parallel != 1 || params.embedding ||
+            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE) ||
+            !params.lora_adapters.empty() || !params.control_vectors.empty() ||
+            params.n_gpu_layers == 0 || params.speculative.draft.mtp_host || params.expert_disk_gib > 0.0f) {
+        return false;
+    }
+
+    if (params.base_item.size() != 2) {
+        return false;
+    }
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (params.tensor_split[i] > 0.0f) {
+            return false;
+        }
+    }
+
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_dflash = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
+    if ((has_draft && !spec_mtp) || spec_dflash) {
+        return false;
+    }
+
+    {
+        struct gguf_init_params gp = {   true,   nullptr };
+        gguf_context_ptr gctx(gguf_init_from_file(params.model.path.c_str(), gp));
+        if (!gctx) {
+            return false;
+        }
+        const int64_t arch_id = gguf_find_key(gctx.get(), "general.architecture");
+        if (arch_id < 0 || gguf_get_kv_type(gctx.get(), arch_id) != GGUF_TYPE_STRING) {
+            return false;
+        }
+        const std::string arch = gguf_get_val_str(gctx.get(), arch_id);
+        if (arch != "qwen4exp") {
+            return false;
+        }
+        const int64_t exp_id = gguf_find_key(gctx.get(), (arch + ".expert_count").c_str());
+        if (exp_id < 0 || gguf_get_kv_type(gctx.get(), exp_id) != GGUF_TYPE_UINT32 ||
+                gguf_get_val_u32(gctx.get(), exp_id) == 0) {
+            return false;
+        }
+        const int64_t blk_id = gguf_find_key(gctx.get(), (arch + ".block_count").c_str());
+        if (blk_id < 0 || gguf_get_kv_type(gctx.get(), blk_id) != GGUF_TYPE_UINT32) {
+            return false;
+        }
+        block_count = (int32_t) gguf_get_val_u32(gctx.get(), blk_id);
+        if (block_count < 2) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static common_device_ranges common_device_ranges_for(const std::vector<ggml_backend_dev_t> & ordered,
+        const std::vector<unsigned> & extents) {
+    std::vector<ggml_backend_dev_t> physical;
+    if (!ordered.empty()) {
+        for (ggml_backend_dev_t dev : ordered) {
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && !ggml_backend_dev_is_meta(dev)) {
+                physical.push_back(dev);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && !ggml_backend_dev_is_meta(dev)) {
+                physical.push_back(dev);
+            }
+        }
+    }
+    common_device_ranges ranges;
+    if (extents.size() != 2 || physical.size() < 4) return {};
+    int first = 0, second = 0;
+
+    if (int(extents[0]) > 0 || int(extents[1]) > 0) {
+        if (int(extents[0]) < 2 || int(extents[1]) < 2 ||
+                size_t(int(extents[0]) + int(extents[1])) != physical.size()) {
+            return {};
+        }
+        first  = int(extents[0]);
+        second = int(extents[1]);
+    } else {
+        size_t best_cut = 0;
+        long best_cross = -1;
+        size_t best_imbalance = 0;
+        for (size_t cut = 2; cut + 2 <= physical.size(); ++cut) {
+            long cross = 0;
+            for (size_t i = 0; i < cut; ++i) {
+                for (size_t j = cut; j < physical.size(); ++j) {
+                    if (ggml_backend_dev_direct_link(physical[i], physical[j])) {
+                        ++cross;
+                    }
+                }
+            }
+            const size_t other = physical.size() - cut;
+            const size_t imbalance = cut > other ? cut - other : other - cut;
+            if (best_cross < 0 || cross < best_cross || (cross == best_cross && imbalance < best_imbalance)) {
+                best_cross = cross;
+                best_cut = cut;
+                best_imbalance = imbalance;
+            }
+        }
+        if (best_cut == 0 || best_cross != 0) {
+            return {};
+        }
+        auto has_intra_link = [&](size_t lo, size_t hi) {
+            for (size_t i = lo; i < hi; ++i) {
+                for (size_t j = i + 1; j < hi; ++j) {
+                    if (ggml_backend_dev_direct_link(physical[i], physical[j])) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!has_intra_link(0, best_cut) || !has_intra_link(best_cut, physical.size())) {
+            return {};
+        }
+        first  = (int) best_cut;
+        second = (int) (physical.size() - best_cut);
+    }
+
+    ranges.emplace_back(physical.begin(), physical.begin() + first);
+    ranges.emplace_back(physical.begin() + first, physical.begin() + first + second);
+    return ranges;
+}
+
+static common_device_ranges common_device_ranges_for(const common_device_table & table) {
+    return common_device_ranges_for(table.ordered, table.extents);
+}
+
+static bool common_unpack_rows(const common_device_ranges & ranges, std::vector<ggml_backend_dev_t> & physical,
+        int & first, int & second) {
+    if (ranges.size() != 2 || ranges.front().size() < 2 || ranges.back().size() < 2) return false;
+    physical = ranges.front();
+    physical.insert(physical.end(), ranges.back().begin(), ranges.back().end());
+    first = int(ranges.front().size());
+    second = int(ranges.back().size());
+    return true;
+}
+
+bool local_field(const common_params & params, std::vector<ggml_backend_dev_t> & physical,
+                               int & first, int & second, int32_t & block_count) {
+    if (!common_read_model_bounds(params, block_count)) return false;
+    return common_unpack_rows(common_device_ranges_for(params.devices, params.base_item), physical, first, second);
+}
+
+static std::unique_ptr<llama_current_index> ready_group(common_params & params, const common_device_ranges & ranges, int32_t block_count) {
+    std::vector<ggml_backend_dev_t> physical;
+    int first = 0, second = 0;
+    if (!common_unpack_rows(ranges, physical, first, second)) {
+        return nullptr;
+    }
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    const bool has_draft = params.speculative.has_dft();
+    const int32_t saved_batch     = params.n_batch;
+    const int32_t saved_ubatch    = params.n_ubatch;
+    const auto    saved_split     = params.split_mode;
+    const int32_t saved_domain[2] = { params.group_width[0], params.group_width[1] };
+    auto restore_params = [&]() {
+        params.n_batch         = saved_batch;
+        params.n_ubatch        = saved_ubatch;
+        params.split_mode      = saved_split;
+        params.group_width[0] = saved_domain[0];
+        params.group_width[1] = saved_domain[1];
+    };
+
+    if (!params.ubatch_size_explicit) {
+        int32_t target_ub = 4096;
+        if (params.n_ctx > 0 && params.n_ctx < target_ub) {
+            target_ub = params.n_ctx;
+        }
+        if (params.batch_size_explicit) {
+            params.n_ubatch = std::min(params.n_batch, target_ub);
+        } else {
+            params.n_ubatch = target_ub;
+            params.n_batch  = target_ub;
+        }
+    } else if (!params.batch_size_explicit && params.n_batch < params.n_ubatch) {
+        params.n_batch = params.n_ubatch;
+    }
+    params.split_mode      = LLAMA_SPLIT_MODE_TENSOR;
+    params.group_width[0] = first;
+    params.group_width[1] = second;
+
+    std::vector<ggml_backend_dev_t> dev_list = physical;
+    dev_list.push_back(nullptr);
+    std::vector<size_t> rank_rows(physical.size(), 0);
+    for (size_t i = size_t(first); i < physical.size(); ++i) {
+        rank_rows[i] = 1;
+    }
+
+    auto first_field = common_model_params_to_llama(params);
+    first_field.devices         = dev_list.data();
+    first_field.group_width[0] = first;
+    first_field.group_width[1] = second;
+    first_field.load_mode       = LLAMA_LOAD_MODE_NONE;
+
+    auto mixed_view = common_model_params_to_llama(params);
+    mixed_view.devices         = dev_list.data();
+    mixed_view.split_mode      = LLAMA_SPLIT_MODE_LAYER;
+    mixed_view.group_width[0] = 0;
+    mixed_view.group_width[1] = 0;
+    mixed_view.load_mode       = LLAMA_LOAD_MODE_NONE;
+
+    auto current_page = common_context_params_to_llama(params);
+
+    common_params params_dft = common_base_params_to_speculative(params);
+    auto mparams_dft = common_model_params_to_llama(params_dft);
+    auto cparams_dft = common_context_params_to_llama(params_dft);
+    mparams_dft.no_expert_store = true;
+    if (spec_mtp) {
+        cparams_dft.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.mtp_auto_ubatch = params.speculative.draft.n_ubatch == 0;
+    }
+    cparams_dft.n_rs_seq = 0;
+
+    const uint32_t h_sink_rows = spec_mtp
+        ? (uint32_t) params.n_batch + (uint32_t) (params.n_parallel * (params.speculative.draft.n_max + 2)) : 0;
+
+    const common_fit_extra_model extra = {
+        /*.path_model   =*/ params_dft.model.path.c_str(),
+        /*.mparams      =*/ &mparams_dft,
+        /*.cparams      =*/ &cparams_dft,
+        /*.shares_model =*/ !has_draft,
+          false,
+          h_sink_rows,
+          false,
+    };
+
+    std::vector<size_t> fit_margins = params.fit_params_target;
+    if (!params.fit_params_target_set) {
+        for (size_t & m : fit_margins) {
+            m -= std::min(m, COMMON_FIT_TARGET_DEFAULT);
+        }
+    }
+
+    std::vector<float> open_group(llama_max_devices(), 0.0f);
+    std::vector<float> other_section(llama_max_devices(), 0.0f);
+    std::vector<llama_model_tensor_buft_override> fixed_row(llama_max_tensor_buft_overrides());
+    std::vector<llama_model_tensor_buft_override> first_frame(llama_max_tensor_buft_overrides());
+
+    std::vector<common_fit_rank_snapshot> fixed_entry, open_block;
+    struct fit_state_guard {
+        ~fit_state_guard() {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            ggml_expert_store_set_hot_limit(-1, -1, 0);
+        }
+    } guard;
+
+    std::vector<size_t> live_free(physical.size(), 0);
+    std::vector<size_t> live_total(physical.size(), 0);
+    for (size_t i = 0; i < physical.size(); ++i) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(physical[i], &free_b, &total_b);
+        if (!free_b || !total_b) {
+            restore_params();
+            return nullptr;
+        }
+        live_free[i]  = free_b;
+        live_total[i] = total_b;
+    }
+
+    const ggml_log_level fit_log_lvl = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+
+
+
+    std::vector<size_t> caps(physical.size(), 0);
+    int hot[2] = { -1, -1 };
+    int32_t local_part = 0;
+    bool plan_ok = false;
+
+    auto saved_record = [&](int32_t forced_cut) -> bool {
+        first_field = common_model_params_to_llama(params);
+        first_field.devices         = dev_list.data();
+        first_field.group_width[0] = first;
+        first_field.group_width[1] = second;
+        first_field.load_mode       = LLAMA_LOAD_MODE_NONE;
+        if (forced_cut > 0) {
+            first_field.local_part = forced_cut;
+        }
+
+        mixed_view = common_model_params_to_llama(params);
+        mixed_view.devices         = dev_list.data();
+        mixed_view.split_mode      = LLAMA_SPLIT_MODE_LAYER;
+        mixed_view.group_width[0] = 0;
+        mixed_view.group_width[1] = 0;
+        mixed_view.load_mode       = LLAMA_LOAD_MODE_NONE;
+
+        current_page = common_context_params_to_llama(params);
+
+        std::fill(open_group.begin(), open_group.end(), 0.0f);
+        std::fill(other_section.begin(), other_section.end(), 0.0f);
+        std::fill(fixed_row.begin(), fixed_row.end(), llama_model_tensor_buft_override{});
+        std::fill(first_frame.begin(), first_frame.end(), llama_model_tensor_buft_override{});
+        if (!params.tensor_buft_overrides.empty()) {
+            const size_t n_copy = std::min(params.tensor_buft_overrides.size(), fixed_row.size());
+            std::copy_n(params.tensor_buft_overrides.data(), n_copy, fixed_row.data());
+            std::copy_n(params.tensor_buft_overrides.data(), n_copy, first_frame.data());
+        }
+        fixed_entry.clear();
+        open_block.clear();
+
+        common_fit_set_local_scope(true);
+        common_fit_rank_snapshot_sink(&fixed_entry);
+        if (common_fit_params(params.model.path.c_str(), &first_field, &current_page,
+                open_group.data(), fixed_row.data(), fit_margins.data(), params.fit_params_target_set,
+                params.fit_params_min_ctx, params.cache_ram_mib,
+                has_draft || spec_mtp ? &extra : nullptr, fit_log_lvl) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            return false;
+        }
+
+        const int32_t cur_cut = first_field.local_part > 0 ? first_field.local_part : (block_count * first) / (first + second);
+        if (cur_cut <= 0 || cur_cut >= block_count) {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            return false;
+        }
+        first_field.local_part = cur_cut;
+        for (int i = 0; i < first; ++i) {
+            other_section[(size_t) i] = (float) cur_cut / (float) first;
+        }
+        for (int i = 0; i < second; ++i) {
+            other_section[(size_t) (first + i)] = (float) (block_count - cur_cut) / (float) second;
+        }
+        mixed_view.tensor_split = other_section.data();
+        auto full_mark = current_page;
+
+        common_fit_rank_snapshot_sink(&open_block);
+        if (common_fit_params(params.model.path.c_str(), &mixed_view, &full_mark,
+                other_section.data(), first_frame.data(), fit_margins.data(), params.fit_params_target_set,
+                params.fit_params_min_ctx, params.cache_ram_mib, nullptr, fit_log_lvl) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            return false;
+        }
+        common_fit_rank_snapshot_sink(nullptr);
+        common_fit_set_local_scope(false);
+
+        if (first_field.ple_host_read || mixed_view.ple_host_read) {
+            return false;
+        }
+
+        for (size_t i = 0; i < physical.size(); ++i) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(physical[i], &free_b, &total_b);
+            if (!free_b || !total_b) return false;
+            const auto record_it = params.inner_entry.find(physical[i]);
+            const size_t short_point = record_it == params.inner_entry.end() ? 0 : record_it->second;
+            if (short_point >= free_b) {
+                COM_ERR("%s: not enough memory on %s\n", __func__, ggml_backend_dev_name(physical[i]));
+                return false;
+            }
+            live_free[i]  = free_b - short_point;
+            live_total[i] = total_b;
+        }
+
+        std::vector<size_t> trial_caps(physical.size(), 0);
+        int trial_hot[2] = { -1, -1 };
+
+        if (!common_interval_check(physical, fixed_entry, open_block, live_free, live_total, cur_cut, block_count,
+                first, second, h_sink_rows, forced_cut, params.model.path, trial_caps, trial_hot)) return false;
+        caps.swap(trial_caps);
+        hot[0] = trial_hot[0];
+        hot[1] = trial_hot[1];
+        local_part = cur_cut;
+        return true;
+    };
+
+    const int32_t user_cut = first_field.local_part;
+    int32_t prop_cut = 0;
+    if (user_cut <= 0 && block_count >= first + second) {
+        const int32_t cand_cut = (block_count * first) / (first + second);
+        if (cand_cut > 0 && cand_cut < block_count &&
+                (cand_cut % first) == 0 && ((block_count - cand_cut) % second) == 0) {
+            prop_cut = cand_cut;
+        }
+    }
+    if (prop_cut > 0) {
+        plan_ok = saved_record(prop_cut);
+    }
+    if (!plan_ok) {
+        plan_ok = saved_record(user_cut > 0 ? user_cut : 0);
+    }
+    if (!plan_ok) {
+        restore_params();
+        if (!params.mmproj.path.empty()) {
+            throw std::runtime_error("the vision projector could not be placed with these settings; reduce the context size or change the device configuration and retry.");
+        }
+        return nullptr;
+    }
+
+    auto session = std::make_unique<llama_current_index>();
+    if (!session->init(params.model.path.c_str(), mixed_view, first_field, current_page,
+            physical, rank_rows, caps, size_t(4) << 30, h_sink_rows)) {
+        restore_params();
+        if (!params.mmproj.path.empty()) {
+            throw std::runtime_error("could not initialise the model with the vision projector and these settings; reduce the context size or change the device configuration and retry.");
+        }
+        return nullptr;
+    }
+
+    return session;
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -1194,13 +1683,70 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                     params.speculative.draft.window);
         }
     }
-    auto mparams = common_model_params_to_llama(params);
+
+    const auto devices = common_device_table_for(params);
+    if (!model_only) {
+        int32_t count = 0;
+        const auto physical_rows = common_read_model_bounds(params, count) ? common_device_ranges_for(devices) : common_device_ranges{};
+        auto session = ready_group(params, physical_rows, count);
+        if (session) {
+            llama_context * lctx = session->active_context();
+            llama_model   * model = const_cast<llama_model *>(llama_get_model(lctx));
+            pimpl->full_index = std::move(session);
+
+            common_fit_log_memory_stage(model, "model_loaded");
+
+            const llama_vocab * vocab = llama_model_get_vocab(model);
+            common_init_sampler_from_model(model, params.sampling);
+            if (params.sampling.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
+                COM_WRN("%s", "vocab does not have an EOS token, ignoring --ignore-eos\n");
+                params.sampling.ignore_eos = false;
+            }
+            for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
+                if (llama_vocab_is_eog(vocab, i)) {
+                    COM_TRC("added %s logit bias = %f\n", common_token_to_piece(vocab, i).c_str(), -INFINITY);
+                    params.sampling.logit_bias_eog.push_back({i, -INFINITY});
+                }
+            }
+            if (params.sampling.ignore_eos) {
+                params.sampling.logit_bias.insert(
+                        params.sampling.logit_bias.end(),
+                        params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
+            }
+
+            const uint32_t n_seq = llama_n_seq_max(lctx);
+            pimpl->samplers.resize(n_seq);
+            pimpl->samplers_seq_config.resize(n_seq);
+            for (int i = 0; i < (int) n_seq; ++i) {
+                pimpl->samplers[i].reset(common_sampler_init(model, params.sampling));
+                pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
+                if (params.sampling.backend_sampling) {
+                    llama_set_sampler(lctx, i, pimpl->samplers_seq_config[i].sampler);
+                    if (auto * alt = pimpl->full_index->current_sample(1)) {
+                        llama_set_sampler(alt, i, pimpl->samplers_seq_config[i].sampler);
+                    }
+                }
+            }
+
+            common_fit_log_memory_stage(model, "sched_reserve");
+            common_fit_log_host_resident_pools(model);
+            set_process_priority(params.cpuparams.priority);
+            pimpl->threadpools.init(lctx, params);
+            if (auto * alt = pimpl->full_index->current_sample(1)) {
+                pimpl->threadpools.attach(alt);
+            }
+            return;
+        }
+    }
+
+    auto mparams = common_project_model(params, devices);
     auto cparams = common_context_params_to_llama(params);
 
     if (params.fit_params) {
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
+        // the draft context is created from the same base params and follows the main context, fit both together
         const bool has_draft  = params.speculative.has_dft();
         const bool spec_mtp   = std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -1215,6 +1761,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         mparams_dft.no_expert_store = true;
         if (spec_mtp) {
             cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            cparams_dft.mtp_auto_ubatch = params.speculative.draft.n_ubatch == 0;
         }
         cparams_dft.n_rs_seq = 0;
         if (params_dft.speculative.draft.mtp_host) {
@@ -1226,10 +1773,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             ? (uint32_t) params.n_batch + (uint32_t) (params.n_parallel * (params.speculative.draft.n_max + 2)) : 0;
 
         const common_fit_extra_model extra = {
-                                params_dft.model.path.c_str(),
-                                &mparams_dft,
-                                &cparams_dft,
-                                !has_draft,
+              params_dft.model.path.c_str(),
+              &mparams_dft,
+              &cparams_dft,
+              !has_draft, // an MTP context runs on the weights of the main model
             spec_dflash,
             h_sink_rows,
             params_dft.speculative.draft.mtp_host,
@@ -1272,6 +1819,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
+    // these decision models return a score for each token via the embeddings output
+    // TODO: maybe improve this in the future
     const auto decision_type = common_get_decision_type(model);
     if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
         decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2) {
@@ -1286,12 +1835,15 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         LOG_INF("%s", "decision model reads the embeddings output, enabling embedding mode\n");
     }
 
+    // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch
+    // (server.cpp does this check for --embedding, but before the model is loaded)
     if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {
         LOG_WRN("embeddings enabled: setting n_batch = n_ubatch = %u\n", cparams.n_ubatch);
         cparams.n_batch = cparams.n_ubatch;
         params.n_batch  = params.n_ubatch;
     }
 
+    // load and optionally apply lora adapters
     for (auto & la : params.lora_adapters) {
         llama_adapter_lora_ptr lora;
         lora.reset(llama_adapter_lora_init(model, la.path.c_str()));
@@ -1306,9 +1858,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         la.task_name = buf;
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
-        pimpl->lora.emplace_back(std::move(lora));
+        pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
     }
 
+    // updates params.sampling
+    // TODO: fix naming
     common_init_sampler_from_model(model, params.sampling);
 
     if (params.sampling.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
@@ -1316,6 +1870,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         params.sampling.ignore_eos = false;
     }
 
+    // initialize once
     for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
         if (llama_vocab_is_eog(vocab, i)) {
             COM_TRC("added %s logit bias = %f\n", common_token_to_piece(vocab, i).c_str(), -INFINITY);
@@ -1324,12 +1879,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     if (params.sampling.ignore_eos) {
-
+        // add EOG biases to the active set of logit biases
         params.sampling.logit_bias.insert(
                 params.sampling.logit_bias.end(),
                 params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
     }
 
+    // init the backend samplers as part of the context creation
     pimpl->samplers.resize(cparams.n_seq_max);
     pimpl->samplers_seq_config.resize(cparams.n_seq_max);
 
@@ -1361,11 +1917,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 }
 
 llama_model * common_init_result::model() {
+    if (pimpl->full_index) {
+        auto * ctx = pimpl->full_index->active_context();
+        return ctx ? const_cast<llama_model *>(llama_get_model(ctx)) : nullptr;
+    }
     return pimpl->model.get();
 }
 
 llama_context * common_init_result::context() {
+    if (pimpl->full_index) {
+        return pimpl->full_index->active_context();
+    }
     return pimpl->context.get();
+}
+
+llama_current_index * common_init_result::local_point() {
+    return pimpl->full_index.get();
 }
 
 common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
@@ -1385,6 +1952,7 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
 }
 
+// only for warmup and probe decodes, fill zeros as dummy input
 static void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
     zeros.assign(llama_model_n_embd_out(model), 0.0f);
     for (int32_t i = 0; i < batch.size(); ++i) {
@@ -1474,6 +2042,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         llama_token bos = llama_vocab_bos(vocab);
         llama_token eos = llama_vocab_eos(vocab);
 
+        // some models (e.g. T5) don't have a BOS token
         if (bos != LLAMA_TOKEN_NULL) {
             tmp.push_back(bos);
         }
@@ -1505,6 +2074,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
 
+        // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();
     }
 
@@ -1518,7 +2088,7 @@ common_init_result::~common_init_result() = default;
 std::string common_get_model_endpoint() {
     std::string endpoint = common_get_env("MODEL_ENDPOINT");
     if (endpoint.empty()) {
-
+        // the HF_ENDPOINT variable is respected for backward compatibility
         endpoint = common_get_env("HF_ENDPOINT");
     }
     if (endpoint.empty()) {
@@ -1559,6 +2129,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 
     llama_memory_clear(mem, true);
 
+    // eval 2 tokens to check if the context is compatible
     std::vector<llama_token> tmp;
     tmp.push_back(0);
     tmp.push_back(0);
@@ -1576,6 +2147,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         goto done;
     }
 
+    // try to remove the last tokens
     if (!llama_memory_seq_rm(mem, 0, 1, -1)) {
         COM_TRC("%s", "the context does not support partial sequence removal\n");
         res = COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -1645,15 +2217,21 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 }
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {
+    return common_project_model(params, common_device_table_for(params));
+}
+
+static llama_model_params common_project_model(common_params & params, const common_device_table & table) {
     auto mparams = llama_model_default_params();
 
-    if (!params.devices.empty()) {
-        mparams.devices = params.devices.data();
+    if (!table.ordered.empty()) {
+        mparams.devices = table.ordered.data();
     }
 
     mparams.n_gpu_layers    = params.n_gpu_layers;
     mparams.main_gpu        = params.main_gpu;
-    mparams.split_mode      = params.split_mode;
+    mparams.split_mode      = table.wire_mode;
+    mparams.group_width[0] = table.width[0];
+    mparams.group_width[1] = table.width[1];
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
@@ -1690,6 +2268,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+
+    if (!params.speculative.has_dft() && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+
+        cparams.n_mtp_qsa_rollback = uint32_t(std::max(0, params.speculative.mtp_verify_max(params.speculative.draft.n_max))) + 1;
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -1726,10 +2310,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     return cparams;
 }
 
+//
+// Threadpool utils
+//
+
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params) {
     struct ggml_threadpool_params tpp;
 
-    ggml_threadpool_params_init(&tpp, params.n_threads);
+    ggml_threadpool_params_init(&tpp, params.n_threads); // setup the defaults
 
     if (params.mask_valid) {
         std::memcpy(&tpp.cpumask, &params.cpumask, GGML_MAX_N_THREADS);
@@ -1779,6 +2367,7 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
             return;
         }
 
+        // start the non-batch threadpool in the paused state
         tpp.paused = true;
     }
 
@@ -1792,6 +2381,16 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
 
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
 }
+
+void common_threadpools::attach(llama_context * ctx) const {
+    if (ctx && threadpool) {
+        llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+    }
+}
+
+//
+// Vocab utils
+//
 
 std::vector<llama_token> common_tokenize(
   const struct llama_context * ctx,
@@ -1808,7 +2407,7 @@ std::vector<llama_token> common_tokenize(
            const std::string & text,
                         bool   add_special,
                         bool   parse_special) {
-
+    // upper limit for the number of tokens
     int n_tokens = text.length() + 2 * add_special;
     std::vector<llama_token> result(n_tokens);
     n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
@@ -1833,7 +2432,7 @@ std::string common_token_to_piece(const struct llama_context * ctx, llama_token 
 
 std::string common_token_to_piece(const struct llama_vocab * vocab, llama_token token, bool special) {
     std::string piece;
-    piece.resize(piece.capacity());
+    piece.resize(piece.capacity());  // using string internal cache, 15 bytes + '\n'
     const int n_chars = llama_token_to_piece(vocab, token, &piece[0], piece.size(), 0, special);
     if (n_chars < 0) {
         piece.resize(-n_chars);
@@ -1860,36 +2459,41 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
-        GGML_ASSERT(n_chars <= (int32_t)text.size());
+        GGML_ASSERT(n_chars <= (int32_t)text.size());  // whitespace trimming is performed after per-token detokenization
     }
 
     text.resize(n_chars);
 
+    // NOTE: the original tokenizer decodes bytes after collecting the pieces.
     return text;
 }
+
+//
+// Embedding utils
+//
 
 void common_embd_normalize(const float * inp, float * out, int n, int embd_norm) {
     double sum = 0.0;
 
     switch (embd_norm) {
-        case -1:
+        case -1: // no normalisation
             sum = 1.0;
             break;
-        case 0:
+        case 0: // max absolute
             for (int i = 0; i < n; i++) {
                 if (sum < std::abs(inp[i])) {
                     sum = std::abs(inp[i]);
                 }
             }
-            sum /= 32760.0;
+            sum /= 32760.0; // make an int16 range
             break;
-        case 2:
+        case 2: // euclidean
             for (int i = 0; i < n; i++) {
                 sum += inp[i] * inp[i];
             }
             sum = std::sqrt(sum);
             break;
-        default:
+        default: // p-norm (euclidean is p-norm p=2)
             for (int i = 0; i < n; i++) {
                 sum += std::pow(std::abs(inp[i]), embd_norm);
             }
@@ -1915,9 +2519,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
         sum2 += embd2[i] * embd2[i];
     }
 
+    // Handle the case where one or both vectors are zero vectors
     if (sum1 == 0.0 || sum2 == 0.0) {
         if (sum1 == 0.0 && sum2 == 0.0) {
-            return 1.0f;
+            return 1.0f; // two zero vectors are similar
         }
         return 0.0f;
     }
@@ -1925,13 +2530,17 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
     return sum / (sqrt(sum1) * sqrt(sum2));
 }
 
+//
+// Control vector utils
+//
+
 static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info) {
     common_control_vector_data result = { -1, {} };
 
     ggml_context * ctx = nullptr;
     struct gguf_init_params meta_gguf_params = {
-                          false,
-                          &ctx,
+        /* .no_alloc = */ false,
+        /* .ctx      = */ &ctx,
     };
     struct gguf_context * ctx_gguf = gguf_init_from_file(load_info.fname.c_str(), meta_gguf_params);
     if (!ctx_gguf) {
@@ -1949,6 +2558,7 @@ static common_control_vector_data common_control_vector_load_one(const common_co
 
         int layer_idx = -1;
 
+        // split on '.'
         size_t dotpos = name.find('.');
         if (dotpos != std::string::npos && name.substr(0, dotpos) == "direction") {
             try {
@@ -1987,12 +2597,13 @@ static common_control_vector_data common_control_vector_load_one(const common_co
             break;
         }
 
+        // extend if necessary - do not store data for layer 0 (it's not used)
         result.data.resize(std::max(result.data.size(), static_cast<size_t>(result.n_embd * layer_idx)), 0.0f);
 
         const float * src = (const float *) tensor->data;
-        float * dst = result.data.data() + result.n_embd * (layer_idx - 1);
+        float * dst = result.data.data() + result.n_embd * (layer_idx - 1);  // layer 1 at [0]
         for (int j = 0; j < result.n_embd; j++) {
-            dst[j] += src[j] * load_info.strength;
+            dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
         }
 
     }
@@ -2027,7 +2638,7 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
         if (result.n_embd == -1) {
             result = std::move(cur);
         } else {
-            result.data.resize(std::max(result.data.size(), cur.data.size()), 0.0f);
+            result.data.resize(std::max(result.data.size(), cur.data.size()), 0.0f);  // extend if necessary
             for (size_t i = 0; i < cur.data.size(); i++) {
                 result.data[i] += cur.data[i];
             }
@@ -2046,7 +2657,7 @@ ggml_opt_dataset_t common_opt_dataset_init(struct llama_context * ctx, const std
     const int64_t ne_datapoint = llama_n_ctx(ctx);
     const int64_t ndata        = (tokens.size() - ne_datapoint - 1) / stride;
     ggml_opt_dataset_t result = ggml_opt_dataset_init(
-        GGML_TYPE_I32, GGML_TYPE_I32, ne_datapoint, ne_datapoint, ndata,                   1);
+        GGML_TYPE_I32, GGML_TYPE_I32, ne_datapoint, ne_datapoint, ndata, /*ndata_shard =*/ 1);
 
     llama_token * data   = (llama_token *) ggml_opt_dataset_data(result)->data;
     llama_token * labels = (llama_token *) ggml_opt_dataset_labels(result)->data;
@@ -2067,13 +2678,14 @@ ggml_opt_optimizer_params common_opt_lr_pars(void * userdata) {
     return result;
 }
 
+// TODO make all command line args case-insensitive
 static inline bool eq_case_insensitive(char const* a, char const* b) {
     return !
 #if defined(_MSC_VER)
         _stricmp
 #else
         strcasecmp
-#endif
+#endif // defined(_MSC_VER)
         (a, b);
 }
 
@@ -2087,6 +2699,7 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char * n) {
     return GGML_OPT_OPTIMIZER_TYPE_COUNT;
 }
 
+// TODO simplify to use just log and exp
 static float const k_log_2 = std::log(2.f);
 
 void lr_opt::init() {
@@ -2224,7 +2837,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             llama_batch_ext_set_output_logits(res, idx, true);
         }
         if (t.state.data) {
-            llama_batch_ext_set_embd_state(res, idx, t.state);
+            llama_batch_ext_set_embd_state(res, idx, t.state); // contexts without a state input ignore it
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
@@ -2238,7 +2851,7 @@ common_batch common_batch_get_one(llama_context * ctx, const llama_token * token
     common_batch batch(ctx);
 
     auto mem = llama_get_memory(ctx);
-    llama_pos pos = llama_memory_seq_pos_max(mem, 0) + 1;
+    llama_pos pos = llama_memory_seq_pos_max(mem, 0) + 1; // -1 + 1 == 0 when the memory is empty
 
     for (int32_t i = 0; i < n_tokens; ++i) {
         const bool output = i == n_tokens - 1;
@@ -2271,6 +2884,11 @@ bool common_prompt_batch_decode(
 
         GGML_ASSERT(n_new <= n_batch);
 
+        // Decode all but the last token so we can save the memory state before decoding the last token.
+        // This is done so we can restore the session state later and replay the last token.
+        // Memory implementations in recurrent/hybrid models don't support removing tokens from their
+        // memory, so we can't just remove the last token from the memory and replay the last token which
+        // is the reason for this logic.
         llama_tokens prefix_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_tokens_before_last);
         common_batch batch_prefix = common_batch_get_one(ctx, prefix_tokens);
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_prefix.get())) {

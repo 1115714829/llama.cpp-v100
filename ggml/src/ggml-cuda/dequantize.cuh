@@ -420,8 +420,6 @@ static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const 
     }
 }
 
-
-
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq4_nl_32(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 

@@ -30,8 +30,8 @@ settle_result settle(const settle_input & in) noexcept {
     out.retire = true;
     out.retire_bytes = in.pin_bytes;
     out.registered_after = registered;
-    out.overhead = in.rss_file - registered;
-    out.vmlck_moved = in.vm_locked > 0;
+    out.overhead = in.rss_file - registered;  
+    out.vmlck_moved = in.vm_locked > 0;        
     return out;
 }
 
@@ -73,7 +73,7 @@ form_result classify_form(const form_input & in) noexcept {
         out.matched = form::observed;
     }
     if (out.structural > in.delta_usable) {
-        out.residual = out.structural - in.delta_usable;
+        out.residual = out.structural - in.delta_usable;  
     }
     if (x > in.delta_usable) {
 
@@ -82,4 +82,4 @@ form_result classify_form(const form_input & in) noexcept {
     return out;
 }
 
-}
+}  

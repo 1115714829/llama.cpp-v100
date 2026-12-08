@@ -6,10 +6,10 @@
 namespace ggml_expert_pack {
 
 enum class phase : uint8_t {
-    idle      = 0,
-    writing   = 1,
-    published = 2,
-    reading   = 3,
+    idle      = 0,    
+    writing   = 1,    
+    published = 2,    
+    reading   = 3,    
 };
 
 class pack_file {
@@ -76,4 +76,4 @@ private:
     size_t bytes_  = 0;
 };
 
-}
+}  

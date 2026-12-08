@@ -33,13 +33,6 @@ int llama_fit_params(int argc, char ** argv) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-
-
-
-
-
-
-
     if (cparams.n_outputs_max == 0) {
         const auto output_limits = common_get_output_limits(params);
         cparams.n_outputs_max         = output_limits.total;

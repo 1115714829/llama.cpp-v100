@@ -278,9 +278,6 @@ static void top_k_argsort_cuda(
     }
 }
 
-
-
-
 static constexpr int TOP_K_BLOCK_SIZE = 1024;
 static constexpr int TOP_K_CHUNK_SIZE = 1024;
 static constexpr int TOP_K_MERGE_SIZE = 4096;
@@ -293,11 +290,9 @@ static int top_k_next_power_of_2(const int x) {
     return n;
 }
 
-
 static __device__ __forceinline__ bool top_k_better(const float av, const int ai, const float bv, const int bi) {
     return av > bv || (av == bv && ai < bi);
 }
-
 
 static __device__ __forceinline__ void top_k_compare_exchange(float * sv, int * si, const int a, const int b) {
     const float av = sv[a];
@@ -355,7 +350,6 @@ static __global__ void top_k_bitonic_chunk(const float * __restrict__ src,
         cand_i[off] = si[col];
     }
 }
-
 
 template<bool FINAL>
 static __global__ void top_k_bitonic_merge(const float * __restrict__ cand_v,
@@ -428,7 +422,6 @@ static void top_k_bitonic_cuda(ggml_cuda_pool & pool,
     const int k_pad    = top_k_next_power_of_2(k);
     const int n_chunks = (ncols + TOP_K_CHUNK_SIZE - 1) / TOP_K_CHUNK_SIZE;
 
-
     const size_t n_pairs = (size_t) nrows * n_chunks * k_pad;
 
     ggml_cuda_pool_alloc<float> cand_v_alloc(pool, 2 * n_pairs);
@@ -476,7 +469,6 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
-
 
     if (ncols > 1024 && k <= 64 && nrows <= 65535) {
         top_k_bitonic_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);

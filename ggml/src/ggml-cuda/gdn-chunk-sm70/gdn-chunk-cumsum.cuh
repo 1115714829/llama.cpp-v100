@@ -1,11 +1,4 @@
-// GDN chunked prefill (sm_70): inclusive prefix sum of g over the tokens of each
-// chunk, per (chunk, head). Hand written for arbitrary head counts; replaces the
-// TileLang generated kernel, whose shared-memory staging was specialized for Hv = 12.
-// The g layout ([T][H] f32, chunk-major addresses) matches the other GDN kernels.
-// ----------------------------------------------------------------------------
 namespace gdn_chunk_sm70 {
-
-
 
 __global__ void __launch_bounds__(128, 1) gdn_chunk_cumsum_kernel(const int* __restrict__ chunk_indices, const int* __restrict__ cu_seqlens, float* __restrict__ g_cumsum, const float* __restrict__ g_raw, int num_tokens, int real_batch_size, int H) {
   const int64_t row = (int64_t) blockIdx.x * 2;
@@ -29,7 +22,6 @@ __global__ void __launch_bounds__(128, 1) gdn_chunk_cumsum_kernel(const int* __r
     const bool v1 = 0 <= idx + 1 && idx + 1 < num_tokens && idx + 1 < seq_end_idx;
     const float a = v0 ? g_raw[idx * H + h] : 0.0f;
     const float b = v1 ? g_raw[(idx + 1) * H + h] : 0.0f;
-
 
     float p = a + b;
     #pragma unroll

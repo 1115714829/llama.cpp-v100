@@ -490,6 +490,40 @@ def test_n_probs():
             assert "bytes" in prob and type(prob["bytes"]) == list
 
 
+@pytest.mark.parametrize("post_sampling", [False, True])
+def test_token_report_at_partial_utf8_limit(post_sampling: bool):
+    global server
+    server.start()
+    encoded = server.make_request("POST", "/tokenize", data={
+        "content": "🙂", "add_special": False, "with_pieces": True,
+    })
+    assert encoded.status_code == 200
+    part = next(t for t in encoded.body["tokens"] if isinstance(t["piece"], list)
+                and t["piece"] and 0xc2 <= t["piece"][0] <= 0xf4)
+    token, piece = part["id"], part["piece"]
+    request = {"prompt": "A", "cache_prompt": False, "n_predict": 1, "temperature": 0.0,
+               "return_tokens": True, "n_probs": 4, "post_sampling_probs": post_sampling,
+               "logit_bias": [[token, 1000.0]]}
+
+    def assert_record(data):
+        assert data["tokens"] == [token]
+        rows = data["completion_probabilities"]
+        assert [r["id"] for r in rows] == [token]
+        assert rows[0]["bytes"] == piece
+        assert ("prob" if post_sampling else "logprob") in rows[0]
+
+    result = server.make_request("POST", "/completion", data=request)
+    assert result.status_code == 200
+    assert_record(result.body)
+    emitted = []
+    for packet in server.make_stream_request("POST", "/completion", data={**request, "stream": True}):
+        if packet.get("tokens"):
+            emitted.append(packet)
+    assert len(emitted) == 1
+    assert emitted[0]["content"] == ""  # no complete character to release
+    assert_record(emitted[0])
+
+
 def test_n_probs_stream():
     global server
     server.start()

@@ -16,14 +16,17 @@
 #include <thread>
 #include <utility>
 #include <cerrno>
-#include <sys/stat.h>
 
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/mempolicy.h>
 #include <unistd.h>
+#elif defined(_MSC_VER)
+
+#include <intrin.h>
 #endif
 
 namespace {
@@ -211,8 +214,8 @@ std::string parent_path(const std::string & path) {
 }
 
 struct cgroup_roots {
-    std::string v2;
-    std::string v1_mem;
+    std::string v2;        
+    std::string v1_mem;    
     bool        found_v2  = false;
     bool        found_v1  = false;
 };
@@ -322,7 +325,7 @@ cgroup_stat read_cgroup_stat_v1(const std::string & dir) {
         std::string key, number;
         uint64_t value = 0;
         if (!(fields >> key >> number)) {
-            continue;
+            continue;  
         }
         if (!parse_unsigned(number, value)) {
             return st;
@@ -369,9 +372,9 @@ uint64_t cgroup_reclaimable(const cgroup_stat & st, uint64_t current, uint64_t l
 }
 
 enum cgroup_status {
-    CGROUP_HAS_LIMIT = 0,
-    CGROUP_NO_LIMIT  = 1,
-    CGROUP_FAILED    = 2,
+    CGROUP_HAS_LIMIT = 0,  
+    CGROUP_NO_LIMIT  = 1,  
+    CGROUP_FAILED    = 2,  
 };
 
 cgroup_status read_cgroup(const common_admission_paths & paths,
@@ -390,12 +393,12 @@ cgroup_status read_cgroup(const common_admission_paths & paths,
     std::istringstream in(self_cgroup);
     std::string line;
     bool have_cap   = false;
-    bool have_level = false;
-    bool any_error  = false;
+    bool have_level = false;  
+    bool any_error  = false;  
 
     uint64_t min_cap   = 0;
-    uint64_t bind_used = 0;
-    uint64_t bind_rec  = 0;
+    uint64_t bind_used = 0;  
+    uint64_t bind_rec  = 0;  
 
     while (std::getline(in, line)) {
         if (line.empty()) {
@@ -597,7 +600,7 @@ bool read_numa_nodes(const common_admission_paths & paths,
         uint64_t active_file   = 0;
         uint64_t inactive_file = 0;
         if (!meminfo_value(meminfo, "MemTotal", node.total)) return false;
-        if (node.total == 0) continue;
+        if (node.total == 0) continue;  
         uint64_t dirty = 0, writeback = 0;
         if (!meminfo_value(meminfo, "MemFree", node.free) || node.free > node.total ||
             !meminfo_value(meminfo, "Active(file)", active_file) ||
@@ -631,6 +634,63 @@ bool read_process_page_cache(const common_admission_paths & paths, uint64_t & pa
     return true;
 }
 
+}  
+
+static uint64_t admission_mul_div_u64(uint64_t a, uint64_t b, uint64_t c) noexcept {
+#if defined(__SIZEOF_INT128__)
+
+    __extension__ typedef unsigned __int128 admission_u128;
+    return (uint64_t) (((admission_u128) a * (admission_u128) b) / (admission_u128) c);
+#elif defined(_MSC_VER)
+    const unsigned __int64 high = _umulh(a, b);
+    const unsigned __int64 low  = a * b;
+    return _udiv128(high, low, c);
+#else
+
+    const uint32_t a0 = (uint32_t) a, a1 = (uint32_t) (a >> 32);
+    const uint32_t b0 = (uint32_t) b, b1 = (uint32_t) (b >> 32);
+    uint32_t p[4] = {0, 0, 0, 0};
+    {
+
+        const uint16_t al[4] = { (uint16_t) (a), (uint16_t) (a >> 16), (uint16_t) (a >> 32), (uint16_t) (a >> 48) };
+        const uint16_t bl[4] = { (uint16_t) (b), (uint16_t) (b >> 16), (uint16_t) (b >> 32), (uint16_t) (b >> 48) };
+        uint64_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                acc[i + j] += (uint64_t) al[i] * (uint64_t) bl[j];
+            }
+        }
+        for (int i = 0; i < 7; ++i) {
+            acc[i + 1] += acc[i] >> 16;
+            acc[i] &= 0xffffULL;
+        }
+        p[0] = (uint32_t) acc[0] | ((uint32_t) acc[1] << 16);
+        p[1] = (uint32_t) acc[2] | ((uint32_t) acc[3] << 16);
+        p[2] = (uint32_t) acc[4] | ((uint32_t) acc[5] << 16);
+        p[3] = (uint32_t) acc[6] | ((uint32_t) acc[7] << 16);
+    }
+    uint64_t q = 0;
+    uint64_t r = 0;
+    const uint64_t half = (c >> 1) + (c & 1);  
+    for (int i = 127; i >= 0; --i) {
+        const uint32_t limb = p[i / 32];
+        const uint32_t bit = (limb >> (i % 32)) & 1;
+        uint64_t t;
+        uint64_t qbit;
+        if (r >= half) {
+
+            t = (r - half) * 2 + (c & 1) + bit;
+            qbit = 1;
+        } else {
+            t = r * 2 + bit;                      
+            qbit = t >= c ? 1 : 0;
+            if (qbit) { t -= c; }
+        }
+        q = (q << 1) | qbit;
+        r = t;
+    }
+    return q;
+#endif
 }
 
 uint64_t common_admission_headroom_bytes(uint64_t mem_total, int host_class) {
@@ -651,7 +711,7 @@ int common_admission_host_class_from_env() {
     if (v != nullptr && (strcmp(v, "own") == 0 || strcmp(v, "OWN") == 0)) {
         return COMMON_ADMISSION_HOST_OWN;
     }
-    return COMMON_ADMISSION_HOST_BORROWED;
+    return COMMON_ADMISSION_HOST_ON_LOAN;
 }
 
 common_admission_config common_admission_config_from_env() {
@@ -779,9 +839,7 @@ common_admission_result common_admission_check(
             uint64_t share = 0;
             if (total_size > 0) {
 
-                __extension__ const unsigned __int128 product =
-                    (__extension__ (unsigned __int128) result.headroom) * supply.nodes[i].total;
-                share = (uint64_t) (product / total_size);
+                share = admission_mul_div_u64(result.headroom, supply.nodes[i].total, total_size);
                 if (share > result.headroom - reserve_sum) {
                     share = result.headroom - reserve_sum;
                 }
@@ -973,7 +1031,7 @@ void common_admission_scope::leave() noexcept {
             state.scopes.notify_all();
         }
         entered_ = false;
-    } catch (...) {}
+    } catch (...) {}  
 }
 common_admission_scope::~common_admission_scope() noexcept { leave(); }
 
@@ -1020,7 +1078,7 @@ bool observe_process_status(uint64_t & rss_file, uint64_t & vm_locked) {
 }
 
 common_admission_observation common_admission_observe() noexcept {
-    common_admission_observation out;
+    common_admission_observation out;  
     try {
 
         if (commitments().process != admission_pid()) {
@@ -1070,7 +1128,7 @@ common_admission_observation common_admission_observe() noexcept {
             }
             if (generation != generation_after || owned != owned_after) {
                 unsettled = common_admission_error::unstable;
-                out.repeated = true;
+                out.repeated = true;  
                 continue;
             }
             admission_owned_math::observation window;
@@ -1226,7 +1284,7 @@ common_admission_status common_admission_lease::settle_pin(uint64_t bytes) noexc
     common_admission_status status;
     status.requested = bytes;
     if (bytes == 0) {
-        status.error = common_admission_error::ok;
+        status.error = common_admission_error::ok;  
         return status;
     }
     const int64_t pid = admission_pid();
@@ -1257,7 +1315,7 @@ common_admission_status common_admission_lease::settle_pin(uint64_t bytes) noexc
             }
             std::unique_lock<std::mutex> guard(state.mutex);
             if (state.owned_pinned != owned_before) {
-                continue;
+                continue;  
             }
 
             admission_pin_math::settle_input in;
@@ -1313,7 +1371,7 @@ void common_admission_lease::release_pin(uint64_t bytes) noexcept {
 
         uint64_t release = bytes < settled_pinned_ ? bytes : settled_pinned_;
         if (release > state.owned_pinned) {
-            release = state.owned_pinned;
+            release = state.owned_pinned;  
         }
         if (release == 0) {
             return;
@@ -1376,11 +1434,15 @@ common_admission_error common_admission_owner::create(uint64_t requested) noexce
     if (slot_ >= 0) return common_admission_error::busy;
     if (!requested) return common_admission_error::ok;
 #ifndef COMMON_ADMISSION_OWNER_TESTING
-
+    // Production does not wire the owner path (mmap/mlock/NUMA admission is test-only); fail closed here.
     return common_admission_error::not_integrated;
 #else
     if (!owner_test) return common_admission_error::not_integrated;
 #endif
+#if !defined(__linux__)
+
+    return common_admission_error::not_integrated;
+#else
     const long page = sysconf(_SC_PAGESIZE);
     uint64_t rounded;
     if (page <= 0 || !checked_add(requested, uint64_t(page)-1, rounded)) return common_admission_error::overflow;
@@ -1400,9 +1462,9 @@ common_admission_error common_admission_owner::create(uint64_t requested) noexce
         auto & entry=state.owners[index];
         entry.occupied=true; entry.bytes=rounded; entry.thread=std::this_thread::get_id();
         ++state.registry_generation;
-        ++state.materializing;
+        ++state.materializing;  
         slot_=index;bytes_=rounded;process_=admission_pid();
-        lease.pending_=0;
+        lease.pending_=0;  
     }
 
     struct materializing_guard {
@@ -1414,7 +1476,7 @@ common_admission_error common_admission_owner::create(uint64_t requested) noexce
                 std::lock_guard<std::mutex> lock(state.mutex);
                 if (state.materializing) --state.materializing;
                 ++state.registry_generation;
-            } catch (...) {}
+            } catch (...) {}  
         }
     } materializing{state};
     void * memory=MAP_FAILED;
@@ -1449,7 +1511,7 @@ common_admission_error common_admission_owner::create(uint64_t requested) noexce
                 state.pending-=rounded;
                 state.owned_locked_anon+=rounded;
                 if (state.materializing) --state.materializing;
-                materializing.active=false;
+                materializing.active=false;  
                 ++state.registry_generation;
                 mapping_=memory;bytes_=rounded;slot_=index;process_=admission_pid();published_=true;
                 return common_admission_error::ok;
@@ -1465,6 +1527,7 @@ common_admission_error common_admission_owner::create(uint64_t requested) noexce
         if(slot_>=0) (void)close();
         return common_admission_error::internal;
     }
+#endif   
 }
 
 common_admission_error common_admission_owner::close() noexcept {
@@ -1480,7 +1543,10 @@ common_admission_error common_admission_owner::close() noexcept {
 #ifdef COMMON_ADMISSION_OWNER_TESTING
     if(owner_test && owner_test->fail_stage==5)return common_admission_error::cleanup_failed;
 #endif
+#if defined(__linux__)
+
     if(mapping_ && munmap(mapping_,size_t(bytes_))!=0)return common_admission_error::cleanup_failed;
+#endif
     if(entry.published)state.owned_locked_anon-=bytes_;else state.pending-=bytes_;
     ++state.registry_generation;
     entry={};mapping_=nullptr;bytes_=0;slot_=-1;published_=false;

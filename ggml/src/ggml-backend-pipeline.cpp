@@ -1,7 +1,92 @@
 #include "ggml-backend-sched.h"
+#include "ggml-backend-impl.h"
 
 #include <string.h>
 #include <stdlib.h>
+
+namespace ggml_rebind {
+
+bool normal_group(const std::vector<span> & from, const std::vector<span> & to,
+        const std::vector<size_t> & rank_bytes, const std::vector<size_t> & rank_rows,
+        std::vector<transfer> & result) {
+    if (rank_bytes.size() != rank_rows.size()) return false;
+    auto valid = [&](const span & s) {
+        return s.bytes && s.rank < rank_bytes.size() && s.offset <= rank_bytes[s.rank] &&
+            s.bytes <= rank_bytes[s.rank] - s.offset && s.logical <= size_t(-1) - s.bytes;
+    };
+    auto disjoint = [&](const std::vector<span> & spans) {
+        std::vector<const span *> physical;
+        physical.reserve(spans.size());
+        for (const auto & s : spans) {
+            if (!valid(s)) return false;
+            physical.push_back(&s);
+        }
+        std::sort(physical.begin(), physical.end(), [](const span * a, const span * b) {
+            return a->rank != b->rank ? a->rank < b->rank : a->offset < b->offset;
+        });
+        for (size_t i = 1; i < physical.size(); ++i) {
+            const auto & a = *physical[i - 1];
+            const auto & b = *physical[i];
+            if (a.rank == b.rank && a.bytes > b.offset - a.offset) return false;
+        }
+        return true;
+    };
+    if (!disjoint(from) || !disjoint(to)) return false;
+    using key = std::pair<size_t, size_t>;
+    using groups = std::map<key, std::vector<span>>;
+    auto index = [&](const std::vector<span> & input) {
+        groups g;
+        for (const auto & x : input) g[{x.tensor, rank_rows[x.rank]}].push_back(x);
+        for (auto & kv : g) {
+            auto & v = kv.second;
+            std::sort(v.begin(), v.end(), [](const span & a, const span & b) {
+                return a.logical != b.logical ? a.logical < b.logical : a.bytes > b.bytes;
+            });
+            size_t end = 0, used = 0;
+            for (auto x : v) {
+                const auto e = x.logical + x.bytes;
+                if (e <= end) continue;
+                const auto skip = x.logical < end ? end - x.logical : 0;
+                x.logical += skip; x.offset += skip; x.bytes -= skip;
+                v[used++] = x;
+                end = e;
+            }
+            v.resize(used);
+        }
+        return g;
+    };
+    auto emit = [&](const groups & src, const std::vector<span> & dst, std::vector<transfer> * out) {
+        for (const auto & d : dst) {
+            const auto g = src.find({d.tensor, rank_rows[d.rank]});
+            if (g == src.end()) return false;
+            const auto & v = g->second;
+            auto it = std::lower_bound(v.begin(), v.end(), d.logical,
+                    [](const span & x, size_t pos) { return x.logical+x.bytes <= pos; });
+            for (size_t p = d.logical, end = p+d.bytes; p < end; ++it) {
+                if (it == v.end() || it->logical > p) return false;
+                const auto n = std::min(end,it->logical+it->bytes)-p;
+                if (out) {
+                    transfer x{it->rank,it->offset+p-it->logical,d.rank,d.offset+p-d.logical,n};
+                    if (!out->empty()) {
+                        auto & y = out->back();
+                        if (x.src_rank == y.src_rank && x.dst_rank == y.dst_rank &&
+                            x.src_offset == y.src_offset+y.bytes && x.dst_offset == y.dst_offset+y.bytes) {
+                            y.bytes += n;
+                        } else out->push_back(x);
+                    } else out->push_back(x);
+                }
+                p += n;
+            }
+        }
+        return true;
+    };
+    std::vector<transfer> next;
+    if (!emit(index(from), to, &next) || !emit(index(to), from, nullptr)) return false;
+    result.swap(next);
+    return true;
+}
+
+}
 
 void ggml_backend_sched_set_n_stages(ggml_backend_sched_t sched, int n_stages) {
     GGML_ASSERT(sched);
@@ -47,38 +132,100 @@ void ggml_backend_sched_set_n_stages(ggml_backend_sched_t sched, int n_stages) {
     }
 }
 
-bool ggml_backend_sched_pipeline_async_reclaim() {
-    static const bool enabled = [] {
-        const char * value = getenv("GGML_PIPELINE_ASYNC_STAGE_RECLAIM");
-        return !(value && strcmp(value, "0") == 0);
-    }();
-    return enabled;
+namespace ggml_rebind {
+
+void ggml_iv_insert(iv_map & m, size_t lo, size_t hi) {
+        if (lo >= hi) return;
+        auto it = m.lower_bound(lo);
+        if (it != m.begin() && std::prev(it)->second >= lo) --it;
+        while (it != m.end() && it->first <= hi) {
+            lo = std::min(lo, it->first);
+            hi = std::max(hi, it->second);
+            it = m.erase(it);
+        }
+        m.emplace(lo, hi);
+    }
+
+void ggml_iv_remove(iv_map & m, size_t lo, size_t hi) {
+        if (lo >= hi) return;
+        auto it = m.lower_bound(lo);
+        if (it != m.begin() && std::prev(it)->second > lo) --it;
+        while (it != m.end() && it->first < hi) {
+            const size_t a = it->first;
+            const size_t b = it->second;
+            it = m.erase(it);
+            if (a < lo) m.emplace(a, lo);
+            if (b > hi) m.emplace(hi, b);
+        }
+    }
+
+void ggml_main_item(std::vector<iv_map> & first_cell, std::vector<iv_map> & next_index, std::vector<size_t> & free_bytes, size_t min_big_hole, size_t space, size_t lo, size_t hi) {
+        if (lo >= hi) return;
+        auto & m = first_cell[space];
+        auto & bm = next_index[space];
+        auto it = m.lower_bound(lo);
+        if (it != m.begin() && std::prev(it)->second >= lo) --it;
+        size_t removed = 0;
+        while (it != m.end() && it->first <= hi) {
+            if (it->second - it->first >= min_big_hole) bm.erase(it->first);
+            lo = std::min(lo, it->first);
+            hi = std::max(hi, it->second);
+            removed += it->second - it->first;
+            it = m.erase(it);
+        }
+        m.emplace(lo, hi);
+        if (hi - lo >= min_big_hole) bm.emplace(lo, hi);
+        free_bytes[space] += (hi - lo) - removed;
+    }
+
+void ggml_short_node(std::vector<iv_map> & first_cell, std::vector<iv_map> & next_index, std::vector<size_t> & free_bytes, size_t min_big_hole, size_t space, size_t lo, size_t hi) {
+        if (lo >= hi) return;
+        auto & m = first_cell[space];
+        auto & bm = next_index[space];
+        auto it = m.lower_bound(lo);
+        if (it != m.begin() && std::prev(it)->second > lo) --it;
+        while (it != m.end() && it->first < hi) {
+            const size_t a = it->first;
+            const size_t b = it->second;
+            if (b - a >= min_big_hole) bm.erase(a);
+            it = m.erase(it);
+            free_bytes[space] -= (b - a);
+            if (a < lo) {
+                m.emplace(a, lo);
+                if (lo - a >= min_big_hole) bm.emplace(a, lo);
+                free_bytes[space] += (lo - a);
+            }
+            if (b > hi) {
+                m.emplace(hi, b);
+                if (b - hi >= min_big_hole) bm.emplace(hi, b);
+                free_bytes[space] += (b - hi);
+            }
+        }
+    }
 }
 
-static void wait_step(ggml_backend_sched_t sched, int stage_id, bool recycle) {
+bool ggml_backend_sched_pipeline_async_reclaim() {
+
+    return true;
+}
+
+static void ggml_backend_sched_stage_wait(ggml_backend_sched_t sched, int stage_id, bool recycle) {
     struct ggml_backend_sched_stage * stage = &sched->stages[stage_id];
-    static const bool trace_wait = false;
 
     for (int b = 0; b < sched->n_backends; b++) {
         if (stage->backend_seq[b] == 0) {
             continue;
         }
 
-        const int64_t start = trace_wait ? ggml_time_us() : 0;
         if (ggml_backend_sched_has_workers(sched)) {
             ggml_backend_sched_worker_wait_done(sched, b, stage->backend_seq[b]);
         }
-        const int64_t submitted = trace_wait ? ggml_time_us() : 0;
         const bool defer = recycle && ggml_backend_sched_pipeline_async_reclaim() &&
             ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_GPU;
         if (!defer && stage->done[b] != NULL) {
             ggml_backend_event_synchronize(stage->done[b]);
         }
-        if (trace_wait) {
-            GGML_LOG_INFO("prefill reclaim ubatch=%lld slot=%d backend=%d start_us=%lld worker_us=%lld event_us=%lld\n",
-                    (long long) stage->ubatch_id, stage_id, b, (long long) start,
-                    (long long) (submitted - start), (long long) (ggml_time_us() - submitted));
-        }
+
     }
 
     if (stage->error != NULL) {
@@ -101,7 +248,7 @@ bool ggml_backend_sched_pipeline_begin(ggml_backend_sched_t sched, struct ggml_c
     struct ggml_backend_sched_stage * stage = &sched->stages[s];
 
     if (stage->in_flight) {
-        wait_step(sched, s, true);
+        ggml_backend_sched_stage_wait(sched, s, true);
     }
     if (sched->pipeline_error != GGML_STATUS_SUCCESS) {
 
@@ -116,10 +263,32 @@ bool ggml_backend_sched_pipeline_begin(ggml_backend_sched_t sched, struct ggml_c
     sched->context_buffer_size = stage->context_buffer_size;
 
     const int slot = (int) (ubatch_id % sched->n_copies);
+
+    std::vector<std::pair<ggml_tensor *, ggml_backend_t>> placements;
+    const bool domain_allocation = ggml_backend_meta_pipeline_mode();
+    if (domain_allocation) {
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            auto node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_SEQ_SCATTER && strncmp(node->name, "hc_member_scatter-", 18) == 0) {
+                auto backend = ggml_backend_sched_get_tensor_backend(sched, node);
+                if (!backend) { return false; }
+                placements.emplace_back(node, backend);
+            }
+        }
+    }
     ggml_backend_sched_reset(sched);
+    for (const auto & p : placements) { ggml_backend_sched_set_tensor_backend(sched, p.first, p.second); }
     sched->next_copy = slot;
 
-    if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+    stage->allocation_lane = domain_allocation ? 5 + slot : 0;
+    const int old_lane = domain_allocation ? ggml_backend_meta_set_descriptor_lane(stage->allocation_lane) : 0;
+    const bool allocated = [&] {
+        const size_t nodes = size_t(ggml_graph_n_nodes(graph)) + size_t(graph->n_leafs);
+        ggml_backend_meta_submission_scope submission(domain_allocation, nodes*(1+GGML_MAX_SRC));
+        return ggml_backend_sched_alloc_graph(sched, graph);
+    }();
+    if (domain_allocation) { ggml_backend_meta_set_descriptor_lane(old_lane); }
+    if (!allocated) {
         return false;
     }
 
@@ -167,12 +336,20 @@ int ggml_backend_sched_pipeline_next_stage(ggml_backend_sched_t sched) {
     return sched->next_stage;
 }
 
+void ggml_backend_sched_pipeline_wait_shape_change(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+
+    for (int s = 0; s < sched->n_stages; ++s) {
+        if (sched->stages[s].in_flight) { ggml_backend_sched_stage_wait(sched, s, false); }
+    }
+}
+
 void ggml_backend_sched_pipeline_wait_next_stage(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     const int s = sched->next_stage;
 
     if (sched->stages[s].in_flight) {
-        wait_step(sched, s, true);
+        ggml_backend_sched_stage_wait(sched, s, true);
     }
 }
 
@@ -185,7 +362,7 @@ void ggml_backend_sched_pipeline_wait(ggml_backend_sched_t sched, int64_t ubatch
             continue;
         }
 
-        wait_step(sched, s, false);
+        ggml_backend_sched_stage_wait(sched, s, false);
         return;
     }
 

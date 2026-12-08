@@ -49,7 +49,6 @@ void llama_server_terminate() {
     }
 }
 
-
 // wrapper function that handles exceptions and logs errors
 // this is to make sure handler_t never throws exceptions; instead, it returns an error response
 static server_http_context::handler_t ex_wrapper(server_http_context::handler_t func) {

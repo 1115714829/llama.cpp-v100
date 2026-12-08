@@ -77,6 +77,10 @@ private:
     size_t total_size() const;
 };
 
+//
+// llama_kv_cache_dsv4
+//
+
 // DSV4 uses a normal raw/SWA token cache plus compressed K-only block caches.
 // The compressed caches are storage only; DSV4-specific visibility and block
 // planning are handled by llama_kv_cache_dsv4_context / llm_graph_input_dsv4.
@@ -106,6 +110,10 @@ public:
 
     ~llama_kv_cache_dsv4() = default;
 
+    //
+    // llama_memory_i
+    //
+
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
@@ -134,6 +142,10 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    //
+    // llama_kv_cache_dsv4 specific API
+    //
 
     llama_kv_cache_iswa * get_raw() const;
     llama_kv_cache      * get_csa() const;
@@ -171,6 +183,8 @@ private:
     void clear_compressed(llama_seq_id seq_id, bool data);
 };
 
+// DSV4 raw attention only uses the SWA half of kv_raw. The base half is kept
+// for generic ISWA bookkeeping, but it has no DSV4 layers to expose here.
 class llama_kv_cache_dsv4_raw_context : public llama_memory_context_i {
 public:
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -226,6 +240,8 @@ private:
     const llama_memory_status status;
 };
 
+// DSV4 compressed KV rows are graph outputs, not normal token KV writes.
+// Keep a small context that exposes K tensors without generic apply() semantics.
 class llama_kv_cache_dsv4_comp_context {
 public:
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -262,28 +278,50 @@ public:
     using stream_copy_info = llama_kv_cache::stream_copy_info;
 
     struct comp_plan {
+        // Per-ubatch recipe for updating compressor state, committing completed
+        // compressed rows, and masking the compressed attention source.
 
+        // APE row ids, i.e. pos % ratio, for the compressor-state updates.
         std::vector<int32_t> state_pos;
 
+        // Current-ubatch source row ids and unique persistent-state
+        // destination row ids for deterministic ring-state updates.
         std::vector<int32_t> state_persist_src_idxs;
         std::vector<int32_t> state_persist_dst_idxs;
 
+        // Device-side rollback restore copies snapshot planes back to the
+        // current compressor-state plane before the graph reads it.
         std::vector<int32_t> state_restore_src_idxs;
         std::vector<int32_t> state_restore_dst_idxs;
 
+        // Device-side rollback snapshots copy rows from the graph-local
+        // [persistent_state | current_ubatch_scratch] tensor into rollback
+        // planes after the graph has computed current-token compressor state.
         std::vector<int32_t> state_snapshot_src_idxs;
         std::vector<int32_t> state_snapshot_dst_idxs;
 
+        // Flattened source row ids used for state-backed commits. Source rows
+        // index the graph-local [persistent_state | current_ubatch_scratch]
+        // tensor. For overlapped compression the first half is previous rows
+        // and the second half is current rows; a final synthetic zero/-inf row
+        // may be addressed for the first block's previous half.
         std::vector<int32_t> state_read_idxs;
 
+        // Final compressed-cache row ids written by state-backed commits.
+        // A non-boundary CSA/LID decode step can target a masked scratch row.
         std::vector<int64_t> state_write_idxs;
 
+        // RoPE positions for state-backed commits.
         std::vector<int32_t> state_write_pos;
 
+        // Number of completed compressed rows visible for each query token.
         std::vector<int32_t> n_visible;
 
+        // Number of streams used by the attention graph for this ubatch.
         int64_t n_stream = 1;
 
+        // Graph-width for compressed rows. This can be larger than n_visible
+        // so masked padding rows do not force a new graph at every CSA block.
         int64_t n_kv = 0;
     };
 
@@ -310,11 +348,19 @@ public:
 
     virtual ~llama_kv_cache_dsv4_context();
 
+    //
+    // llama_memory_context_i
+    //
+
     bool next()  override;
     bool apply() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+
+    //
+    // llama_kv_cache_dsv4_context specific API
+    //
 
     const llama_kv_cache_dsv4_raw_context * get_raw() const;
     const llama_kv_cache_dsv4_comp_context * get_csa() const;

@@ -765,9 +765,7 @@ bool ggml_cuda_ar_allreduce(
 
     // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
     // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
-    // NCCL's behaviour. Skipped for exact collectives, which must stay bitwise.
-    // The pre-conversion zeroes inactive shards so the inner paths see them as
-    // already-prepared compute tensors.
+
     const bool use_bf16 =
         input_type == GGML_TYPE_F32 &&
         !exact &&

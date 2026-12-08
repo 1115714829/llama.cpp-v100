@@ -16,9 +16,9 @@ held_result normalize_held(uint64_t rss_file, uint64_t vm_locked,
 struct ancestor {
     uint64_t limit;
     uint64_t current;
-    uint64_t headroom;
+    uint64_t headroom;  
     bool finite;
-    bool hard_usage;
+    bool hard_usage;  
 };
 struct charge_result {
     error status;
@@ -43,7 +43,7 @@ enum class observation_error { ok, unstable, invalid_owner_observation, invalid_
 
 struct observed_result {
     observation_error status = observation_error::unstable;
-    held_result held{error::ok, 0, 0, 0};
+    held_result held{error::ok, 0, 0, 0};  
 };
 
 observed_result normalize_observed(const observation & observed) noexcept;
@@ -52,8 +52,8 @@ enum class ledger_error { ok, unstable, invalid_owner_observation, budget_short,
 
 struct ledger_result {
     ledger_error status = ledger_error::unstable;
-    held_result held{error::ok, 0, 0, 0};
-    charge_result charge{error::ok, 0, 0, 0, false};
+    held_result held{error::ok, 0, 0, 0};        
+    charge_result charge{error::ok, 0, 0, 0, false};  
 };
 
 ledger_result evaluate(const observation & observed, const ancestor * levels, size_t count,

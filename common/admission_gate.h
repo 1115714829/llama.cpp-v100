@@ -6,68 +6,68 @@
 #include <vector>
 
 enum common_admission_host_class {
-    COMMON_ADMISSION_HOST_OWN      = 0,
-    COMMON_ADMISSION_HOST_BORROWED = 1,
+    COMMON_ADMISSION_HOST_OWN      = 0,  
+    COMMON_ADMISSION_HOST_ON_LOAN = 1,  
 };
 
 struct common_admission_node {
     int      id          = -1;
-    uint64_t total       = 0;
-    uint64_t free        = 0;
-    uint64_t reclaimable = 0;
-    uint64_t os_reserve  = 0;
-    uint64_t avail       = 0;
+    uint64_t total       = 0;  
+    uint64_t free        = 0;  
+    uint64_t reclaimable = 0;  
+    uint64_t os_reserve  = 0;  
+    uint64_t avail       = 0;  
 };
 
 struct common_admission_supply {
-    bool      probe_ok     = false;
-    std::string probe_error;
+    bool      probe_ok     = false;  
+    std::string probe_error;         
 
     bool      cgroup_seen        = false;
-    uint64_t  cgroup_limit       = 0;
-    uint64_t  cgroup_usage       = 0;
-    uint64_t  cgroup_reclaimable = 0;
+    uint64_t  cgroup_limit       = 0;  
+    uint64_t  cgroup_usage       = 0;  
+    uint64_t  cgroup_reclaimable = 0;  
 
-    bool      numa_seen = false;
+    bool      numa_seen = false;  
     std::vector<common_admission_node> nodes;
 
     uint64_t  mem_total     = 0;
     uint64_t  mem_available = 0;
 
-    uint64_t  own_page_cache = 0;
-    uint64_t  own_locked     = 0;
+    uint64_t  own_page_cache = 0;  
+    uint64_t  own_locked     = 0;  
 };
 
 struct common_admission_demand {
-    uint64_t committed_bytes = 0;
-    uint64_t resident_bytes   = 0;
-    uint64_t transient        = 0;
+    uint64_t committed_bytes = 0;  
+    uint64_t resident_bytes   = 0;  
+    uint64_t transient        = 0;  
 
 };
 
 enum common_admission_verdict {
-    COMMON_ADMISSION_ADMIT   = 0,
-    COMMON_ADMISSION_DEGRADE = 1,
-    COMMON_ADMISSION_REJECT  = 2,
+    COMMON_ADMISSION_ADMIT   = 0,  
+    COMMON_ADMISSION_DEGRADE = 1,  
+    COMMON_ADMISSION_REJECT  = 2,  
 };
 
 struct common_admission_result {
     int      verdict    = COMMON_ADMISSION_REJECT;
-    uint64_t demand     = 0;
-    uint64_t resident   = 0;
-    uint64_t available  = 0;
-    uint64_t headroom   = 0;
-    uint64_t usable     = 0;
-    uint64_t deficit    = 0;
-    uint64_t shed_bytes = 0;
-    std::vector<common_admission_node> nodes;
-    std::string detail;
+    uint64_t demand     = 0;  
+    uint64_t resident   = 0;  
+    uint64_t available  = 0;  
+    uint64_t headroom   = 0;  
+    uint64_t usable     = 0;  
+    uint64_t deficit    = 0;  
+    uint64_t shed_bytes = 0;  
+    std::vector<common_admission_node> nodes;  
+    std::string detail;        
 };
 
 struct common_admission_config {
-    int      host_class        = COMMON_ADMISSION_HOST_BORROWED;
-    uint64_t headroom_override = 0;
-    bool     degrade_allowed   = true;
+    int      host_class        = COMMON_ADMISSION_HOST_ON_LOAN;  
+    uint64_t headroom_override = 0;  
+    bool     degrade_allowed   = true;  
 };
 
 struct common_admission_paths {
@@ -133,7 +133,7 @@ public:
     common_admission_status settle_pin(uint64_t bytes) noexcept;
 
     void release_pin(uint64_t bytes) noexcept;
-    uint64_t pending_bytes() const noexcept { return pending_; }
+    uint64_t pending_cell() const noexcept { return pending_; }
 
     uint64_t settled_pinned_bytes() const noexcept { return settled_pinned_; }
 private:
@@ -168,10 +168,10 @@ private:
 struct common_admission_owner_test_input {
     common_admission_supply supply;
     common_admission_config config;
-    int fail_stage = 0;
-    bool fail_cleanup = false;
+    int fail_stage = 0;  
+    bool fail_cleanup = false;  
     unsigned fail_touch_page = 1;
-    const admission_numa::operations * numa_operations = nullptr;
+    const admission_numa::operations * numa_operations = nullptr;  
 
     bool override_process_status = false;
     uint64_t override_rss_file = 0;
@@ -193,14 +193,14 @@ void common_admission_owner_test_materializing(unsigned & materializing) noexcep
 
 struct common_admission_observation {
     common_admission_error error = common_admission_error::unstable;
-    uint64_t rss_file          = 0;
-    uint64_t vm_locked         = 0;
-    uint64_t owned_locked_anon = 0;
-    uint64_t unclassified_locked = 0;
-    uint64_t held_bytes        = 0;
-    uint64_t legacy_resident_cap = 0;
-    unsigned attempts          = 0;
-    bool repeated              = false;
+    uint64_t rss_file          = 0;  
+    uint64_t vm_locked         = 0;  
+    uint64_t owned_locked_anon = 0;  
+    uint64_t unclassified_locked = 0;  
+    uint64_t held_bytes        = 0;  
+    uint64_t legacy_resident_cap = 0;  
+    unsigned attempts          = 0;  
+    bool repeated              = false;  
 };
 
 common_admission_observation common_admission_observe() noexcept;

@@ -1,4 +1,3 @@
-// Portions from Strata and its AC922 fork; Copyright (c) 2026 Niko1221 and the Strata contributors (MIT); see licenses/LICENSE-strata.
 #include "moe-grouped.cuh"
 
 #include "mmid.cuh"
@@ -7,6 +6,45 @@
 #include "ggml-cuda-expert.cuh"
 
 #include <cstdint>
+
+struct moe_grouped_q6_lane {
+    int lo[2], hi[2], sc[2], bo, qi;
+    float d;
+    __device__ __forceinline__ moe_grouped_q6_lane(const block_q6_K * w, int i) {
+        bo=4*(i/16)+(i%16)/8; qi=i%8;
+        const int so=8*(i/16)+(i%16)/4;
+        d=__half2float(w->d);
+#pragma unroll
+        for(int j=0;j<2;++j) {
+            const int v=get_int_b2(w->ql,i+j);
+            const int h=get_int_b2(w->qh,8*(i/16)+i%8+j)>>(2*((i%16)/8));
+            lo[j]=int(((((v & 0x0f0f0f0f) | ((h<<4)&0x30303030)) | 0x80808080u)-0x20202020u)^0x80808080u);
+            hi[j]=int((((((v>>4)&0x0f0f0f0f) | (h&0x30303030)) | 0x80808080u)-0x20202020u)^0x80808080u);
+        }
+        sc[0]=w->scales[so]; sc[1]=w->scales[so+4];
+    }
+    __device__ __forceinline__ float dot(const block_q8_1 * y) const {
+        const auto & a=y[bo]; const auto & b=y[bo+2];
+        const int p=ggml_cuda_dp4a(lo[1],get_int_b4(a.qs,qi+1),ggml_cuda_dp4a(lo[0],get_int_b4(a.qs,qi),0));
+        const int q=ggml_cuda_dp4a(hi[1],get_int_b4(b.qs,qi+1),ggml_cuda_dp4a(hi[0],get_int_b4(b.qs,qi),0));
+        float f=0.0f;
+        f+=__low2float(a.ds)*(p*sc[0]);
+        f+=__low2float(b.ds)*(q*sc[1]);
+        return d*f;
+    }
+};
+
+// Grouped-expert MUL_MAT_ID kernel for Volta (sm_70).
+//
+// The kernel structure follows Strata's src/kernels/cuda/s2_expert_grouped.cu (MIT license):
+// the activation rows of the (token, expert) entries routed to one expert are staged into
+// shared memory, then a warp computes one output row against all staged entries. No column
+// is padded to a fixed tile, unlike the MMQ MUL_MAT_ID path which pads every expert to a J
+// wide tile. The weight row is read once per staged group and reused across the group.
+//
+// Both decode (T <= 8) and prefill use this kernel. The staged group width is picked at
+// launch time (MOE_GROUPED_CT_DECODE / MOE_GROUPED_CT_PREFILL); the column loop keeps a hot
+// expert correct when it receives more columns than the group width.
 
 template <ggml_type type>
 struct moe_grouped_traits;
@@ -92,6 +130,17 @@ static __global__ void moe_grouped_kernel(
             for (int kbx = kbx0; kbx < nblocks_weight; kbx += blocks_per_iter) {
 
                 const char * wb = wrow + (size_t) kbx * bs;
+                if constexpr (type == GGML_TYPE_Q6_K && ROWS == 64 && CT == 16 && !expert_store) {
+
+                    const moe_grouped_q6_lane w(reinterpret_cast<const block_q6_K *>(wb), kqs0);
+#pragma unroll
+                    for (int e = 0; e < CT; ++e) {
+                        if (e < cg_n) {
+                            acc[e] += w.dot(sh_q + e * nblocks_row_q8 + kbx * (QK_K / QK8_1));
+                        }
+                    }
+                    continue;
+                }
 #pragma unroll
                 for (int e = 0; e < CT; ++e) {
                     if (e < cg_n) {
@@ -202,6 +251,13 @@ static void moe_grouped_launch(
     const bool prefill = ncols_avg > MOE_GROUPED_CT_DECODE &&
         (size_t) MOE_GROUPED_CT_PREFILL * nblocks_row_q8 * sizeof(block_q8_1) <= smpbo;
 
+    if constexpr (type == GGML_TYPE_Q6_K && !expert_store) {
+        if (prefill && nblocks_weight == 2) {
+            moe_grouped_launch_ct<type, 64, 16, expert_store>(vx, expert_bounds, ids_dst, ids_src1, xq, dst,
+                nrows_x, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, n_experts, stream, expert_ptrs);
+            return;
+        }
+    }
     if (prefill) {
         moe_grouped_launch_ct<type, 64, MOE_GROUPED_CT_PREFILL, expert_store>(vx, expert_bounds, ids_dst, ids_src1, xq, dst,
             nrows_x, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, n_experts, stream, expert_ptrs);
@@ -274,7 +330,7 @@ bool ggml_cuda_moe_grouped_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tens
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(),
-            expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1,                    false,
+            expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1,  false,
             lut, stream);
         CUDA_CHECK(cudaGetLastError());
     }

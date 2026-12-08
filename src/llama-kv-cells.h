@@ -66,7 +66,6 @@ public:
         return pos.size();
     }
 
-
     const llama_pos * pos_data() const {
         return pos.data();
     }
@@ -74,7 +73,6 @@ public:
     const seq_set_t * seq_data() const {
         return seq.data();
     }
-
 
     uint32_t seq_n_cells(llama_seq_id seq_id) const {
         assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
@@ -410,8 +408,6 @@ public:
         return seq_pos[seq_id].rbegin()->first;
     }
 
-
-
     std::vector<uint32_t> seq_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
@@ -595,18 +591,6 @@ private:
     }
 };
 
-
-
-
-
-
-
-
-
-
-
-
-
 static inline bool llama_kv_cells_pos_run_ok(const llama_pos * pos, uint32_t j0, uint32_t j1) {
     int32_t broken = 0;
     for (uint32_t j = j0; j < j1; ++j) {
@@ -615,7 +599,6 @@ static inline bool llama_kv_cells_pos_run_ok(const llama_pos * pos, uint32_t j0,
     return !broken;
 }
 
-
 static inline bool llama_kv_cells_pos_empty(const llama_pos * pos, uint32_t j0, uint32_t j1) {
     int32_t used = 0;
     for (uint32_t j = j0; j < j1; ++j) {
@@ -623,8 +606,6 @@ static inline bool llama_kv_cells_pos_empty(const llama_pos * pos, uint32_t j0, 
     }
     return !used;
 }
-
-
 
 static inline int64_t llama_kv_cells_ring_oldest(const llama_kv_cells & cells, uint32_t head) {
     const uint32_t size = cells.size();
@@ -638,7 +619,6 @@ static inline int64_t llama_kv_cells_ring_oldest(const llama_kv_cells & cells, u
 
     head %= size;
 
-
     const uint32_t e_end = head + (size - used);
     if (e_end <= size) {
         if (!llama_kv_cells_pos_empty(pos, head, e_end)) {
@@ -649,9 +629,6 @@ static inline int64_t llama_kv_cells_ring_oldest(const llama_kv_cells & cells, u
     }
 
     const uint32_t oldest = e_end % size;
-
-
-
 
     if (pos[oldest] < 0) {
         return -1;
@@ -668,10 +645,6 @@ static inline int64_t llama_kv_cells_ring_oldest(const llama_kv_cells & cells, u
 
     return oldest;
 }
-
-
-
-
 
 static inline void llama_kv_cells_ring_window(uint32_t size, uint32_t oldest, uint32_t end, uint32_t n_swa, int32_t * row) {
     const uint32_t avail = (end + size - oldest) % size + 1;

@@ -1,6 +1,45 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Portions (c) 1CatAI; zhinianqin/flash-attention-v100 and NVIDIA CUTLASS. See licenses/LICENSE-flash-attention-sm70 and licenses/LICENSE-cute-cutlass.
-
+// ============================================================================
+// fattn-sm70-d256-kernel.cuh
+//
+// SM70 (Volta) D256 FlashAttention "Split-D N32" kernel.
+//
+// ORIGIN: core adapted from the 1CatAI D256 Split-D kernel
+//   repo : 1CatAI/1Cat-vLLM
+//   path : csrc/attention/sm70_v37/tail.cu   (HEAD fcf59f8e9)
+//   (c) 1CatAI, BSD-3-Clause compatible.
+// The support layer (Mask, sm70_* helpers, gemm) is vendored from
+//   zhinianqin/flash-attention-v100 @ c2eda5e (BSD-3-Clause);
+//   see licenses/LICENSE-flash-attention-sm70.
+// CuTe/CUTLASS: see sm70-vendor/ (licenses/LICENSE-cute-cutlass).
+//
+// This file contains ONLY the device-side kernel + traits + helpers. The
+// upstream torch host wrapper (onecat_v37_dense_state_float_raw) is NOT
+// included -- the llama.cpp launcher in fattn-sm70-d256.cu drives the kernel
+// directly.
+//
+// Only the staged-f16 dense path is kept: no paged KV, no in-kernel q4/q8
+// dequant, no per-warp register P. SplitKV3 remains behind the template flag;
+// the llama.cpp launcher does not select it yet.
+//
+// The verified compute core is UNMODIFIED: SmemLayout (pitch-68 K / TT swizzled
+// V), HMMA.884 QK+PV atoms, the K ping-pong double buffer (V is staged in two
+// rounds per block), online softmax with row_scale_exchange and the
+// __launch_bounds__(256,1) smem budget (kSmemBytes==45568; the ~253-255
+// registers still cap the kernel at 1 CTA/SM).
+// Deviations from upstream, all required for llama.cpp semantics:
+//  * the causal Mask is replaced by a range mask (col >= kv_len -> -inf): the
+//    llama.cpp mask carries the causal/padding semantics and test masks are
+//    arbitrary;
+//  * one explicit mask add after the range mask: an f16 mask is added, an I32
+//    range mask sets every column outside its two [lo, hi) windows to -inf;
+//  * a mask pre-scan (sm70_d256_mask_bounds_kernel) gives, per (batch, q
+//    block), the first non-zero and the last above -inf column: the explicit
+//    mask add skips the all-zero prefix and the KV walk stops at the last
+//    block that can contribute. Without mask_bounds every block in
+//    [0, ceil(kv_len/kBlockN)) is visited (no causal bound);
+//  * a 0/0 guard for fully masked rows in the dense output and the merge.
+// ============================================================================
 #pragma once
 
 #include <cstdint>
@@ -205,7 +244,7 @@ template <int kPhase, typename TensorO, typename TensorP,
           typename SmemTensor, typename TiledMma, typename TensorB,
           typename TensorBWords, typename TensorBNext,
           typename TensorBNextWords>
-__device__ __forceinline__ void splitd_pv_gemm_tt_phase(
+__device__ __forceinline__ void splitd_pv_gemm_tt_interval(
     TensorO &acc_o,
     const TensorP &tPrP,
     const SmemTensor &sV,
@@ -215,14 +254,14 @@ __device__ __forceinline__ void splitd_pv_gemm_tt_phase(
     TensorBNextWords &next_b_words,
     TiledMma tiled_mma,
     int lane) {
-    constexpr int kPhases = decltype(size<2>(tPrP))::value;
-    static_assert(kPhase < kPhases);
-    if constexpr (kPhase + 1 < kPhases) {
+    constexpr int kIntervals = decltype(size<2>(tPrP))::value;
+    static_assert(kPhase < kIntervals);
+    if constexpr (kPhase + 1 < kIntervals) {
         load_v_fragment_tt(sV, next_b_words, kPhase + 1, lane);
     }
     cute::gemm(tiled_mma, tPrP(_, _, kPhase), current_b, acc_o);
-    if constexpr (kPhase + 1 < kPhases) {
-        splitd_pv_gemm_tt_phase<kPhase + 1>(
+    if constexpr (kPhase + 1 < kIntervals) {
+        splitd_pv_gemm_tt_interval<kPhase + 1>(
             acc_o, tPrP, sV, next_b, next_b_words,
             current_b, current_b_words, tiled_mma, lane);
     }
@@ -249,7 +288,7 @@ __device__ __forceinline__ void splitd_pv_gemm_tt(
     static_assert(decltype(size<0>(b0_words))::value == 2);
     static_assert(decltype(size<1>(b0_words))::value == 2);
     load_v_fragment_tt(sV, b0_words, 0, lane);
-    splitd_pv_gemm_tt_phase<0>(
+    splitd_pv_gemm_tt_interval<0>(
         acc_o, tPrP, sV, b0, b0_words, b1, b1_words,
         tiled_mma, lane);
 }
@@ -1188,4 +1227,4 @@ void sm70_d256_window_merge_kernel(
     }
 }
 
-}
+}   

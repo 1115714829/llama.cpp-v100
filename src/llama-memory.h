@@ -85,10 +85,7 @@ struct llama_memory_i {
 
     virtual ~llama_memory_i() = default;
 
-
-
-
-    void set_owner(llama_context * lctx) { owner = lctx; }
+    virtual void set_owner(llama_context * lctx) { owner = lctx; }
     llama_context * get_owner() const { return owner; }
 
     // split the input batch into a set of ubatches and verify that they can fit into the cache
@@ -110,8 +107,6 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
-
-
     virtual void set_kq_range_allowed(bool allowed) { GGML_UNUSED(allowed); }
 
     //
@@ -132,15 +127,11 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
-
-
     virtual void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const = 0;
 
     //
     // state write/read
     //
-
-
 
     virtual bool seq_ops_write_device() const { return false; }
 

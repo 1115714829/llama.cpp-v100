@@ -265,7 +265,6 @@ static void ggml_compute_forward_dup_flt(
     }
 }
 
-
 template<typename src_t>
 static void ggml_compute_forward_dup_to_q(
         const ggml_compute_params * params,
@@ -6011,7 +6010,6 @@ void ggml_compute_forward_soft_max(
     }
 }
 
-
 // ggml_compute_forward_soft_max_ext_back
 
 static void ggml_compute_forward_soft_max_ext_back_f32(
@@ -6206,7 +6204,6 @@ void ggml_compute_forward_clamp(
                 ggml_compute_forward_clamp_f16(params, dst);
             } break;
         case GGML_TYPE_BF16:
-        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
@@ -6357,7 +6354,6 @@ static void ggml_mrope_cache_init(
         theta_e *= theta_scale;
     }
 }
-
 
 template<typename T>
 static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * cache, const T * src_data, T * dst_data, const int scale = 2) {
@@ -6858,7 +6854,6 @@ static void ggml_compute_forward_im2col_f32(
     }
 }
 
-
 // ggml_compute_forward_im2col_f16
 // src0: kernel [OC, IC, KH, KW]
 // src1: image [N, IC, IH, IW]
@@ -7057,7 +7052,6 @@ void ggml_compute_forward_im2col_back_f32(
     }
 }
 
-
 // ggml_compute_forward_im2col_3d_f16
 // src0: kernel [OC*IC, KD, KH, KW]
 // src1: image [N*IC, ID, IH, IW]
@@ -7084,7 +7078,6 @@ static void ggml_compute_forward_im2col_3d_f16(
     const int32_t d1 = ((const int32_t *)(dst->op_params))[7];
     const int32_t d2 = ((const int32_t *)(dst->op_params))[8];
     const int32_t IC = ((const int32_t *)(dst->op_params))[9];
-
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -7175,7 +7168,6 @@ static void ggml_compute_forward_im2col_3d_f32(
     const int32_t d2 = ((const int32_t *)(dst->op_params))[8];
     const int32_t IC = ((const int32_t *)(dst->op_params))[9];
 
-
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -7238,7 +7230,6 @@ static void ggml_compute_forward_im2col_3d_f32(
         }
     }
 }
-
 
 void ggml_compute_forward_im2col_3d(
         const ggml_compute_params * params,
@@ -7380,7 +7371,6 @@ void ggml_compute_forward_col2im_1d(
 
 // ggml_compute_forward_conv_2d
 
-
 static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params,
                                               const ggml_tensor *         kernel,  // [KW, KH, IC, OC]
                                               const ggml_tensor *         src,     // [W, H, C, N]
@@ -7484,7 +7474,6 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
         ggml_call_mul_mat(kernel_type, params, patch_n, c_out, knl_n, tmp, knl_data, gemm_output);
 
         ggml_barrier(params->threadpool);
-
 
         //permute back [OC, N, OH, OW] to [N, OC, OH, OW]
         const int64_t permute_per_thread = (patch_n + params->nth - 1) / params->nth;
@@ -8489,7 +8478,6 @@ void ggml_compute_forward_upscale(
     }
 }
 
-
 // ggml_compute_forward_pad
 
 template<bool circular_t>
@@ -8563,7 +8551,6 @@ static void ggml_compute_forward_pad_f32(
         }
     }
 }
-
 
 void ggml_compute_forward_pad(
     const ggml_compute_params * params,
@@ -8972,7 +8959,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const int64_t rv2 = neq2/nev2;
     const int64_t rv3 = neq3/nev3;
 
-
     const int32_t q_head_boundary = ggml_get_op_params_i32(dst, 5);
     GGML_ASSERT(q_head_boundary <= 0 || (q_head_boundary < neq2 && nek2 == 2 && nev2 == 2));
 
@@ -9222,14 +9208,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     GGML_ASSERT(k->type == v->type);
     const ggml_type kv_type = k->type;
 
-
     // broadcast factors
     const int64_t rk2 = neq2/nek2;
     const int64_t rk3 = neq3/nek3;
 
     const int64_t rv2 = neq2/nev2;
     const int64_t rv3 = neq3/nev3;
-
 
     const int32_t q_head_boundary = ggml_get_op_params_i32(dst, 5);
     GGML_ASSERT(q_head_boundary <= 0 || (q_head_boundary < neq2 && nek2 == 2 && nev2 == 2));
@@ -9428,7 +9412,6 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
                 M[tq] = Mnew;
 
-
                 S[tq] += ggml_vec_soft_max_f32(KV_TILE_SZ, kq_row, kq_row, Mnew);
             }
 
@@ -9579,7 +9562,6 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t DK = nek0;
     const int64_t DV = nev0;
     const int64_t N  = neq1;
-
 
     GGML_ASSERT(ne0 == DV);
     GGML_ASSERT(ne2 == N);
@@ -10796,7 +10778,6 @@ static void ggml_compute_forward_rwkv_wkv6_f32(
     }
     ggml_barrier(params->threadpool);
 
-
     #if defined(__AVX__) && !defined(__AVX512F__)
         #define GGML_F32X GGML_F32x8
         #define GGML_F32X_SET1 GGML_F32x8_SET1
@@ -10951,7 +10932,6 @@ static void ggml_compute_forward_rwkv_wkv6_f32(
     #endif
 }
 
-
 void ggml_compute_forward_rwkv_wkv6(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -11007,7 +10987,6 @@ static void ggml_compute_forward_gla_f32(
         memset(dst_data, 0, T * C * sizeof(float));
     }
     ggml_barrier(params->threadpool);
-
 
     #if defined(__AVX__) && !defined(__AVX512F__)
         #define GGML_F32X GGML_F32x8
@@ -11151,7 +11130,6 @@ static void ggml_compute_forward_gla_f32(
         }
     #endif
 }
-
 
 void ggml_compute_forward_gla(
         const ggml_compute_params * params,
@@ -11395,7 +11373,6 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     }
 }
 
-
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -11453,7 +11430,6 @@ void ggml_compute_forward_gated_delta_net(
             }
     }
 }
-
 
 // ggml_compute_forward_dsv4_hc_comb
 
@@ -11964,7 +11940,6 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
         }
     #endif
 }
-
 
 void ggml_compute_forward_rwkv_wkv7(
         const ggml_compute_params * params,
@@ -12555,12 +12530,9 @@ void ggml_compute_forward_lightning_indexer(
     }
 }
 
-
-
 void ggml_compute_forward_qsa_select(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-
 
     const bool pool_only = ggml_get_op_params_i32(dst, 3) == 1;
 
@@ -12579,7 +12551,7 @@ void ggml_compute_forward_qsa_select(
     const int64_t n_tokens   = q->ne[2];
     const int64_t n_pool     = pcell->ne[0];
     const int64_t n_rows     = k->ne[2];
-    const int64_t kpool      = pool_only ? 0 : pidx->ne[0];
+    const int64_t cells_per_entry      = pool_only ? 0 : pidx->ne[0];
     const int64_t n_sel      = dst->ne[0];
 
     const float   head_scale = ggml_get_op_params_f32(dst, 0);
@@ -12591,7 +12563,6 @@ void ggml_compute_forward_qsa_select(
 
     const int ith = params->ith;
     const int nth = params->nth;
-
 
     char    * wdata  = (char *) params->wdata + ith*((n_embd + 2*n_pool)*sizeof(float) + CACHE_LINE_SIZE);
     float   * k_f32  = (float *) wdata;
@@ -12625,7 +12596,6 @@ void ggml_compute_forward_qsa_select(
             order[p - lo]  = (int32_t) (p - lo);
         }
 
-
         const int64_t nk = std::min<int64_t>(nv, n_top);
         std::partial_sort(order, order + nk, order + nv, [scores](int32_t a, int32_t b) {
             return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
@@ -12646,15 +12616,14 @@ void ggml_compute_forward_qsa_select(
             continue;
         }
 
-
         for (int64_t r = 0; r < nk; ++r) {
-            for (int64_t c = 0; c < kpool; ++c) {
+            for (int64_t c = 0; c < cells_per_entry; ++c) {
                 const int32_t cell = *(const int32_t *) ((const char *) pidx->data + c*pidx->nb[0] + (lo + order[r])*pidx->nb[1]);
                 GGML_ASSERT(cell != sentinel && "qsa select: a visible pool has a padded member");
                 out[n++] = cell;
             }
         }
-        for (int64_t c = 0; c < kpool - 1; ++c) {
+        for (int64_t c = 0; c < cells_per_entry - 1; ++c) {
             const int32_t cell = *(const int32_t *) ((const char *) tidx->data + c*tidx->nb[0] + t*tidx->nb[1]);
             if (cell != sentinel) {
                 out[n++] = cell;
@@ -12663,11 +12632,9 @@ void ggml_compute_forward_qsa_select(
         for (; n < n_sel; ++n) {
             out[n] = -1;
         }
-        GGML_ASSERT(n_top*kpool + kpool - 1 == n_sel);
+        GGML_ASSERT(n_top*cells_per_entry + cells_per_entry - 1 == n_sel);
     }
 }
-
-
 
 void ggml_compute_forward_qsa_expand(
         const ggml_compute_params * params,
@@ -12684,13 +12651,13 @@ void ggml_compute_forward_qsa_expand(
 
     const int64_t n_top    = ids->ne[0];
     const int64_t n_tokens = ids->ne[1];
-    const int64_t kpool    = pidx->ne[0];
+    const int64_t cells_per_entry    = pidx->ne[0];
     const int64_t n_pool   = pidx->ne[1];
     const int64_t n_sel    = dst->ne[0];
 
     const int32_t sentinel = ggml_get_op_params_i32(dst, 0);
 
-    GGML_ASSERT(n_top*kpool + kpool - 1 == n_sel);
+    GGML_ASSERT(n_top*cells_per_entry + cells_per_entry - 1 == n_sel);
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -12700,20 +12667,19 @@ void ggml_compute_forward_qsa_expand(
         int32_t    * out = (int32_t *) ((char *) dst->data + t*dst->nb[1]);
         int64_t      n   = 0;
 
-
         for (int64_t r = 0; r < n_top; ++r) {
             const int32_t pool = *(const int32_t *) (row + r*ids->nb[0]);
             if (pool < 0) {
                 break;
             }
             GGML_ASSERT(pool < n_pool);
-            for (int64_t c = 0; c < kpool; ++c) {
+            for (int64_t c = 0; c < cells_per_entry; ++c) {
                 const int32_t cell = *(const int32_t *) ((const char *) pidx->data + c*pidx->nb[0] + pool*pidx->nb[1]);
                 GGML_ASSERT(cell != sentinel && "qsa expand: a kept pool has a padded member");
                 out[n++] = cell;
             }
         }
-        for (int64_t c = 0; c < kpool - 1; ++c) {
+        for (int64_t c = 0; c < cells_per_entry - 1; ++c) {
             const int32_t cell = *(const int32_t *) ((const char *) tidx->data + c*tidx->nb[0] + t*tidx->nb[1]);
             if (cell != sentinel) {
                 out[n++] = cell;
@@ -12724,8 +12690,6 @@ void ggml_compute_forward_qsa_expand(
         }
     }
 }
-
-
 
 void ggml_compute_forward_qsa_attn(
         const ggml_compute_params * params,
@@ -12759,7 +12723,6 @@ void ggml_compute_forward_qsa_attn(
 
     const int ith = params->ith;
     const int nth = params->nth;
-
 
     float * wdata = (float *) params->wdata + ith*(DK + 2*DV + CACHE_LINE_SIZE_F32);
     float * k_f32 = wdata;
@@ -12803,7 +12766,6 @@ void ggml_compute_forward_qsa_attn(
                 vf = v_f32;
             }
 
-            // online softmax
             const float M_new = MAX(M, qk);
             const float ms = expf(M - M_new);
             const float vs = expf(qk - M_new);
@@ -12821,8 +12783,6 @@ void ggml_compute_forward_qsa_attn(
         }
     }
 }
-
-
 
 void ggml_compute_forward_seq_scatter(
         const ggml_compute_params * params,
@@ -12859,16 +12819,12 @@ void ggml_compute_forward_seq_scatter(
     }
 }
 
-
-
 void ggml_compute_forward_seq_gather(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
-
-
 
     ggml_compute_forward_dup(params, dst);
 }

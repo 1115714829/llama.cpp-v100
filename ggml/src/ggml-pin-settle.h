@@ -29,6 +29,6 @@ GGML_PIN_SETTLE_MEMBER bool register_ops(const ops * table) noexcept;
 
 GGML_PIN_SETTLE_MEMBER const ops * table() noexcept;
 
-}
+}  
 
 #undef GGML_PIN_SETTLE_MEMBER

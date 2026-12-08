@@ -295,7 +295,7 @@ static int trace_tensor_layer(const ggml_tensor * t) {
     return layer;
 }
 
-}
+}  
 
 bool ggml_cuda_routing_trace_enabled(void) {
     return trace_enabled_cached();

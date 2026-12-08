@@ -1092,3 +1092,471 @@ GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type o) {
             return "undefined";
     };
 }
+
+#include "ggml-backend-impl.h"
+
+namespace ggml_rebind {
+
+bool next_point(const std::vector<transfer> & copies,
+        const std::vector<size_t> & capacity,
+        const std::vector<size_t> & rank_rows,
+        size_t scratch_limit,
+        std::vector<full_range> & result) {
+    const size_t R = capacity.size();
+    if (!R || rank_rows.size() != R || !scratch_limit) return false;
+
+    
+
+
+
+    const size_t chunk_cap = std::max<size_t>(1,
+            std::min<size_t>(scratch_limit >= 4 ? scratch_limit / 4 : 1, size_t(16) << 20));
+
+    std::vector<iv_map> normal_part(R);
+    std::vector<std::vector<std::pair<size_t, size_t>>> other_sample(R);
+    std::vector<transfer> active;
+    active.reserve(copies.size());
+    for (const auto & c : copies) {
+        if (c.src_rank >= R || c.dst_rank >= R || !c.bytes ||
+                rank_rows[c.src_rank] != rank_rows[c.dst_rank] ||
+                c.src_offset > capacity[c.src_rank] || c.bytes > capacity[c.src_rank] - c.src_offset ||
+                c.dst_offset > capacity[c.dst_rank] || c.bytes > capacity[c.dst_rank] - c.dst_offset) {
+            return false;
+        }
+        other_sample[c.dst_rank].emplace_back(c.dst_offset, c.dst_offset + c.bytes);
+        if (c.src_rank == c.dst_rank && c.src_offset == c.dst_offset) {
+            ggml_iv_insert(normal_part[c.dst_rank], c.dst_offset, c.dst_offset + c.bytes);
+        } else {
+            for (size_t off = 0; off < c.bytes;) {
+                const size_t len = std::min(chunk_cap, c.bytes - off);
+                active.push_back({c.src_rank, c.src_offset + off, c.dst_rank, c.dst_offset + off, len});
+                off += len;
+            }
+        }
+    }
+    for (size_t r = 0; r < R; ++r) {
+        auto & v = other_sample[r];
+        std::sort(v.begin(), v.end());
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i - 1].second > v[i].first) return false;
+        }
+    }
+    if (active.empty()) {
+        result.clear();
+        return true;
+    }
+
+    struct short_index {
+        size_t src_rank, src_offset, dst_rank, dst_offset, bytes;
+        bool pinned;
+    };
+    std::vector<std::vector<short_index>> small_row(R);
+    std::vector<iv_map> current_unit(R);
+    std::vector<std::vector<std::pair<size_t, int>>> inner_point(R);
+    for (const auto & c : active) {
+        size_t pos = c.src_offset;
+        const size_t end = c.src_offset + c.bytes;
+        const auto & pin = normal_part[c.src_rank];
+        auto it = pin.lower_bound(pos);
+        if (it != pin.begin() && std::prev(it)->second > pos) --it;
+        auto push_tx = [&](size_t s_lo, size_t s_hi, bool pinned) {
+            const size_t len = s_hi - s_lo;
+            const size_t d_lo = c.dst_offset + (s_lo - c.src_offset);
+            small_row[c.dst_rank].push_back({c.src_rank, s_lo, c.dst_rank, d_lo, len, pinned});
+            if (!pinned) {
+                inner_point[c.src_rank].emplace_back(s_lo, +1);
+                inner_point[c.src_rank].emplace_back(s_hi, -1);
+            }
+        };
+        while (it != pin.end() && it->first < end) {
+            if (it->first > pos) push_tx(pos, it->first, false);
+            const size_t lo = std::max(pos, it->first);
+            const size_t hi = std::min(end, it->second);
+            if (lo < hi) push_tx(lo, hi, true);
+            pos = hi;
+            ++it;
+        }
+        if (pos < end) push_tx(pos, end, false);
+    }
+    for (size_t r = 0; r < R; ++r) {
+        std::sort(small_row[r].begin(), small_row[r].end(),
+                [](const short_index & a, const short_index & b) { return a.dst_offset < b.dst_offset; });
+        size_t cur_lo = 0, cur_hi = 0;
+        for (const auto & t : small_row[r]) {
+            if (!cur_hi) { cur_lo = t.dst_offset; cur_hi = t.dst_offset + t.bytes; }
+            else if (t.dst_offset <= cur_hi) { cur_hi = std::max(cur_hi, t.dst_offset + t.bytes); }
+            else { current_unit[r].emplace(cur_lo, cur_hi); cur_lo = t.dst_offset; cur_hi = t.dst_offset + t.bytes; }
+        }
+        if (cur_hi) current_unit[r].emplace(cur_lo, cur_hi);
+    }
+
+    {
+        std::map<size_t, std::vector<size_t>> isl_members;
+        for (size_t r = 0; r < R; ++r) isl_members[rank_rows[r]].push_back(r);
+        for (const auto & kv : isl_members) {
+            const auto & members = kv.second;
+            const size_t width = members.size();
+            if (width <= 1) continue;
+            for (size_t loc = 1; loc < width; ++loc) {
+                const size_t r = members[loc];
+                if (small_row[r].size() <= 1 || !capacity[r]) continue;
+                const size_t rot_off = (capacity[r] / width) * loc;
+                auto it = std::lower_bound(small_row[r].begin(), small_row[r].end(), rot_off,
+                        [](const short_index & a, size_t off) { return a.dst_offset < off; });
+                if (it != small_row[r].begin() && it != small_row[r].end()) {
+                    std::rotate(small_row[r].begin(), it, small_row[r].end());
+                }
+            }
+        }
+    }
+
+    constexpr size_t min_big_hole = 65536;
+    std::vector<std::map<size_t, std::pair<size_t, size_t>>> open_slot(R);
+    
+    
+    std::vector<std::map<size_t, inner_view>> open_column(R);
+    std::vector<std::map<size_t, outer_range>> mixed_section(2 * R);
+    std::vector<iv_map> first_cell(2 * R);
+    std::vector<iv_map> next_index(2 * R);
+    std::vector<size_t> free_bytes(2 * R, 0);
+    std::vector<iv_map> shared_section(R);
+    std::vector<size_t> pending_cell(R, 0);
+
+
+
+
+    for (size_t r = 0; r < R; ++r) {
+        if (capacity[r] > 0) ggml_main_item(first_cell, next_index, free_bytes, min_big_hole, 2 * r, 0, capacity[r]);
+        ggml_main_item(first_cell, next_index, free_bytes, min_big_hole, 2 * r + 1, 0, scratch_limit);
+        for (const auto & kv : normal_part[r]) ggml_short_node(first_cell, next_index, free_bytes, min_big_hole, 2 * r, kv.first, kv.second);
+
+        auto & evs = inner_point[r];
+        std::sort(evs.begin(), evs.end());
+        iv_map occ_runs;
+        int64_t cur = 0;
+        size_t prev = 0;
+        bool has_prev = false;
+        for (size_t i = 0; i < evs.size(); ) {
+            const size_t x = evs[i].first;
+            if (has_prev && x > prev && cur > 0) {
+                auto & lr = open_slot[r];
+                if (!lr.empty() && std::prev(lr.end())->second.first == prev &&
+                        std::prev(lr.end())->second.second == size_t(cur)) {
+                    std::prev(lr.end())->second.first = x;
+                } else {
+                    lr.emplace(prev, std::make_pair(x, size_t(cur)));
+                }
+                ggml_iv_insert(occ_runs, prev, x);
+            }
+            int64_t delta = 0;
+            while (i < evs.size() && evs[i].first == x) { delta += evs[i].second; ++i; }
+            cur += delta;
+            if (cur < 0) return false;
+            prev = x;
+            has_prev = true;
+        }
+        for (const auto & kv : occ_runs) {
+            open_column[r].emplace(kv.first, inner_view{kv.second, r, kv.first, false});
+            mixed_section[2 * r].emplace(kv.first, outer_range{kv.second, r, kv.first});
+            ggml_short_node(first_cell, next_index, free_bytes, min_big_hole, 2 * r, kv.first, kv.second);
+        }
+    }
+
+
+
+    
+
+
+    
+
+
+
+
+    struct spare_slot { size_t rank, off, bytes; bool scr; };
+    auto mixed_row = [&](size_t src_r, size_t need, std::vector<spare_slot> & got) -> bool {
+        got.clear();
+        auto take_from = [&](size_t space, bool perm_only, bool big_only) {
+            if (!need || !free_bytes[space]) return;
+            const auto & fm = big_only ? next_index[space] : first_cell[space];
+            if (fm.empty()) return;
+            const size_t r = space / 2;
+            const bool is_sc = (space & 1) != 0;
+            std::vector<std::pair<size_t, size_t>> picks;
+            if (is_sc) {
+                for (auto it = fm.begin(); it != fm.end() && need > 0; ++it) {
+                    const size_t a = it->first;
+                    const size_t b = it->second;
+                    const size_t take = std::min(need, b - a);
+                    picks.emplace_back(a, a + take);
+                    got.push_back({r, a, take, true});
+                    need -= take;
+                }
+            } else for (auto rit = fm.rbegin(); rit != fm.rend() && need > 0; ++rit) {
+                const size_t a = rit->first;
+                const size_t b = rit->second;
+                if (!perm_only) {
+                    const size_t take = std::min(need, b - a);
+                    picks.emplace_back(b - take, b);
+                    got.push_back({r, b - take, take, false});
+                    need -= take;
+                } else {
+                    const auto & rm = current_unit[r];
+                    std::vector<std::pair<size_t, size_t>> uncovered;
+                    size_t pos = a;
+                    auto it = rm.lower_bound(a);
+                    if (it != rm.begin() && std::prev(it)->second > a) --it;
+                    while (it != rm.end() && it->first < b) {
+                        if (it->first > pos) uncovered.emplace_back(pos, it->first);
+                        pos = std::max(pos, it->second);
+                        ++it;
+                    }
+                    if (pos < b) uncovered.emplace_back(pos, b);
+                    for (auto uit = uncovered.rbegin(); uit != uncovered.rend() && need > 0; ++uit) {
+                        if (big_only && uit->second - uit->first < min_big_hole) continue;
+                        const size_t take = std::min(need, uit->second - uit->first);
+                        picks.emplace_back(uit->second - take, uit->second);
+                        got.push_back({r, uit->second - take, take, false});
+                        need -= take;
+                    }
+                }
+            }
+            for (const auto & pk : picks) ggml_short_node(first_cell, next_index, free_bytes, min_big_hole, space, pk.first, pk.second);
+        };
+        for (int pass = 0; pass < 2 && need > 0; ++pass) {
+            const bool big_only = (pass == 0);
+            constexpr unsigned char flags[] = {2, 1, 0, 6, 4, 5};
+            for (auto field : flags) {
+                const bool adjacent = (field & 4u) != 0;
+                if (!adjacent) {
+                    take_from(2 * src_r + (field & 1u), (field & 2u) != 0, big_only);
+                } else {
+                    for (size_t i = 0; i < R && need > 0; ++i) {
+                        if (i != src_r && rank_rows[i] == rank_rows[src_r])
+                            take_from(2 * i + (field & 1u), (field & 2u) != 0, big_only);
+                    }
+                }
+            }
+        }
+        return need == 0;
+    };
+
+    auto inner_group = [&](size_t sr, size_t lo, size_t hi) {
+        std::vector<last_page> f_exts;
+        std::vector<saved_item> p_dummy;
+        ggml_spare_section(open_column, sr, lo, hi, f_exts);
+        for (const auto & ex : f_exts) {
+            const size_t sp = 2 * ex.prank + (ex.pscr ? 1 : 0);
+            const size_t len = ex.ohi - ex.olo;
+            p_dummy.clear();
+            ggml_first_unit(mixed_section, sp, ex.poff, ex.poff + len, p_dummy);
+            ggml_main_item(first_cell, next_index, free_bytes, min_big_hole, sp, ex.poff, ex.poff + len);
+        }
+    };
+    auto fixed_block = [&](size_t sr, size_t lo, size_t hi) {
+        if (lo >= hi) return;
+        auto & pm = shared_section[sr];
+        auto it = pm.lower_bound(lo);
+        if (it != pm.begin() && std::prev(it)->second >= lo) --it;
+        size_t removed = 0;
+        while (it != pm.end() && it->first <= hi) {
+            lo = std::min(lo, it->first);
+            hi = std::max(hi, it->second);
+            removed += it->second - it->first;
+            it = pm.erase(it);
+        }
+        if (hi - lo >= min_big_hole) {
+            pending_cell[sr] -= removed;
+            inner_group(sr, lo, hi);
+        } else {
+            pm.emplace(lo, hi);
+            pending_cell[sr] += (hi - lo) - removed;
+        }
+    };
+    auto spare_index = [&](size_t isl) {
+        for (size_t sr = 0; sr < R; ++sr) {
+            if (rank_rows[sr] != isl || shared_section[sr].empty()) continue;
+            for (const auto & kv : shared_section[sr]) {
+                inner_group(sr, kv.first, kv.second);
+            }
+            shared_section[sr].clear();
+            pending_cell[sr] = 0;
+        }
+    };
+
+    std::vector<size_t> cursor(R, 0);
+    std::vector<full_range> out;
+    out.reserve(copies.size() + 4096);
+
+    while (true) {
+        bool any_left = false;
+        std::map<size_t, size_t> isl_free, isl_cnt, isl_rem;
+        for (size_t r = 0; r < R; ++r) {
+            const size_t isl = rank_rows[r];
+            isl_free[isl] += free_bytes[2 * r] + free_bytes[2 * r + 1];
+            if (cursor[r] < small_row[r].size()) {
+                any_left = true;
+                isl_cnt[isl] += 1;
+            }
+        }
+        if (!any_left) break;
+
+        for (const auto & kv : isl_cnt) {
+            const size_t isl = kv.first;
+            const size_t active_r = kv.second;
+            if (isl_free[isl] < std::max(scratch_limit, active_r * (scratch_limit / 2))) {
+                spare_index(isl);
+                size_t refreshed = 0;
+                for (size_t r = 0; r < R; ++r) {
+                    if (rank_rows[r] == isl) refreshed += free_bytes[2 * r] + free_bytes[2 * r + 1];
+                }
+                isl_free[isl] = refreshed;
+            }
+        }
+        isl_rem = isl_free;
+
+        std::vector<std::vector<short_index>> batch(R);
+        std::vector<std::vector<std::pair<size_t, size_t>>> W_iv(R);
+        bool picked_any = false;
+        for (size_t r = 0; r < R; ++r) {
+            if (cursor[r] >= small_row[r].size()) continue;
+            const size_t isl = rank_rows[r];
+            const size_t active_r = std::max<size_t>(1, isl_cnt[isl]);
+            const size_t B = std::max<size_t>(1, std::min(scratch_limit, isl_free[isl] / (2 * active_r)));
+            size_t tot = 0;
+            while (cursor[r] < small_row[r].size()) {
+                const auto & t = small_row[r][cursor[r]];
+                if (tot > 0 && tot + t.bytes > B) break;
+                if (t.bytes > isl_rem[isl]) break;
+                batch[r].push_back(t);
+                auto & wv = W_iv[r];
+                if (!wv.empty() && wv.back().second == t.dst_offset) wv.back().second += t.bytes;
+                else wv.emplace_back(t.dst_offset, t.dst_offset + t.bytes);
+                tot += t.bytes;
+                isl_rem[isl] -= t.bytes;
+                ++cursor[r];
+                picked_any = true;
+            }
+        }
+        if (!picked_any) return false;
+
+        for (size_t r = 0; r < R; ++r) {
+            for (const auto & kv : W_iv[r]) {
+                ggml_short_node(first_cell, next_index, free_bytes, min_big_hole, 2 * r, kv.first, kv.second);
+                ggml_iv_remove(current_unit[r], kv.first, kv.second);
+            }
+        }
+
+        std::vector<saved_item> other_page;
+        std::vector<last_page> left_view;
+        std::vector<spare_slot> holes;
+        for (size_t r = 0; r < R; ++r) {
+            for (const auto & kv : W_iv[r]) {
+                other_page.clear();
+                ggml_first_unit(mixed_section, 2 * r, kv.first, kv.second, other_page);
+                for (const auto & ev : other_page) {
+                    const size_t olen = ev.phi - ev.plo;
+                    left_view.clear();
+                    ggml_spare_section(open_column, ev.orank, ev.ooff, ev.ooff + olen, left_view);
+
+                    std::vector<std::pair<size_t, size_t>> live_sub;
+                    auto & pm = shared_section[ev.orank];
+                    size_t pos = ev.ooff;
+                    const size_t oend = ev.ooff + olen;
+                    auto pit = pm.lower_bound(pos);
+                    if (pit != pm.begin() && std::prev(pit)->second > pos) --pit;
+                    while (pit != pm.end() && pit->first < oend) {
+                        if (pit->first > pos) live_sub.emplace_back(pos, pit->first);
+                        const size_t a = pit->first;
+                        const size_t b = pit->second;
+                        const size_t dl = std::max(a, ev.ooff);
+                        const size_t dh = std::min(b, oend);
+                        pit = pm.erase(pit);
+                        pending_cell[ev.orank] -= (dh - dl);
+                        if (a < ev.ooff) pm.emplace(a, ev.ooff);
+                        if (b > oend) pm.emplace(oend, b);
+                        pos = std::max(pos, dh);
+                    }
+                    if (pos < oend) live_sub.emplace_back(pos, oend);
+                    for (const auto & ls : live_sub) {
+                        const size_t sub_len = ls.second - ls.first;
+                        const size_t sub_plo = ev.plo + (ls.first - ev.ooff);
+                        if (!mixed_row(r, sub_len, holes)) return false;
+                        size_t p_cur = sub_plo;
+                        size_t o_cur = ls.first;
+                        for (const auto & h : holes) {
+                            out.push_back({{r, p_cur, h.rank, h.off, h.bytes}, false, h.scr});
+                            ggml_spare_node(open_column, mixed_section, ev.orank, o_cur, o_cur + h.bytes, h.rank, h.off, h.scr);
+                            p_cur += h.bytes;
+                            o_cur += h.bytes;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (size_t r = 0; r < R; ++r) {
+            for (const auto & t : batch[r]) {
+                if (t.pinned) {
+                    out.push_back({{t.src_rank, t.src_offset, t.dst_rank, t.dst_offset, t.bytes}, false, false});
+                } else {
+                    const size_t olo = t.src_offset;
+                    const size_t ohi = t.src_offset + t.bytes;
+                    const auto & om = open_column[t.src_rank];
+                    auto it = om.lower_bound(olo);
+                    if (it != om.begin() && std::prev(it)->second.end > olo) --it;
+                    size_t copied = 0;
+                    while (it != om.end() && it->first < ohi) {
+                        const size_t ml = std::max(it->first, olo);
+                        const size_t mh = std::min(it->second.end, ohi);
+                        const size_t len = mh - ml;
+                        const size_t poff = it->second.poff + (ml - it->first);
+                        const size_t doff = t.dst_offset + (ml - olo);
+                        out.push_back({{it->second.prank, poff, t.dst_rank, doff, len}, it->second.pscr, false});
+                        copied += len;
+                        ++it;
+                    }
+                    if (copied != t.bytes) return false;
+                }
+            }
+        }
+
+        std::vector<std::vector<std::pair<size_t, int>>> core_index(R);
+        for (size_t r = 0; r < R; ++r) {
+            for (const auto & t : batch[r]) {
+                if (t.pinned) continue;
+                core_index[t.src_rank].emplace_back(t.src_offset, +1);
+                core_index[t.src_rank].emplace_back(t.src_offset + t.bytes, -1);
+            }
+        }
+        std::vector<std::pair<size_t, size_t>> freed;
+        for (size_t sr = 0; sr < R; ++sr) {
+            auto & evs = core_index[sr];
+            if (evs.empty()) continue;
+            std::sort(evs.begin(), evs.end());
+            freed.clear();
+            int64_t cur = 0;
+            size_t prev = 0;
+            bool has_prev = false;
+            for (size_t i = 0; i < evs.size(); ) {
+                const size_t x = evs[i].first;
+                if (has_prev && x > prev && cur > 0) {
+                    if (!ggml_dec_ref(open_slot, sr, prev, x, size_t(cur), freed)) return false;
+                }
+                int64_t delta = 0;
+                while (i < evs.size() && evs[i].first == x) { delta += evs[i].second; ++i; }
+                cur += delta;
+                if (cur < 0) return false;
+                prev = x;
+                has_prev = true;
+            }
+            for (const auto & fr : freed) {
+                fixed_block(sr, fr.first, fr.second);
+            }
+        }
+    }
+
+    result.swap(out);
+    return true;
+}
+
+}

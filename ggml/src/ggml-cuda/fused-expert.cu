@@ -1,4 +1,3 @@
-// Portions from Strata and its AC922 fork; Copyright (c) 2026 Niko1221 and the Strata contributors (MIT); see licenses/LICENSE-strata.
 #include "fused-expert.cuh"
 
 #include "convert.cuh"
@@ -12,6 +11,19 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+
+// W4A16 fused-expert MUL_MAT_ID for Volta (sm_70), ported 1:1 from Strata-AC922's
+// src/kernels/cuda/fused_expert.cu (MIT, Copyright (c) 2026 Niko1221 and the Strata
+// contributors, see licenses/LICENSE-strata). The tile shape, the XOR swizzle, the per-step
+// independent accumulators and the Q4_K/Q5_K/Q5_1/Q8_0 dequantizers are theirs; the expert
+// addressing uses our grouped tables (expert_bounds / ids_src1 / ids_dst).
+//
+// Two output layouts, one per SWIGLU instantiation of the 256 kernel: plain F32 (the SwiGLU
+// epilogue stays in the graph) or, when the MUL_MAT_ID carries the SwiGLU epilogue
+// (ggml_mul_mat_id_get_epilogue(dst) == GGML_MUL_MAT_ID_EPILOGUE_SWIGLU), the F16 H written by
+// the paired-row epilogue below, as in Strata's gu_kernel.
+// The weights are read row interleaved in that case: row 2c of the tile is the gate row of pair
+// c, row 2c+1 its up row, so one BN-row weight tile is exactly BN/2 (gate, up) pairs.
 
 namespace {
 
@@ -401,7 +413,7 @@ __global__ void __launch_bounds__(NT) fused_expert_32_kernel(
     }
 }
 
-}
+}   
 
 static void fused_expert_launch(const ggml_tensor * dst, const char * const * expert_ptrs,
         const int32_t * expert_bounds, const int32_t * ids_src1, const int32_t * ids_dst,
@@ -423,28 +435,15 @@ static void fused_expert_launch(const ggml_tensor * dst, const char * const * ex
 #endif
 
     static const int token_splits = [] {
-        const char * env = std::getenv("GGML_CUDA_DIAG_EXPERT_TILE_SPLITS");
-        const int n = env ? std::atoi(env) : 3;
+
+        const int n = (3);
         return n >= 2 && n <= 4 ? n : 1;
     }();
     const int64_t n_tokens = dst->ne[2];
     const unsigned splits = n_tokens >= 1024 ? (unsigned) token_splits : 1u;
-    static const bool trace = [] {
-        const char * env = std::getenv("GGML_CUDA_DIAG_EXPERT_TILE_TRACE");
-        return env && std::atoi(env) != 0;
-    }();
-    if (trace) {
-        static std::atomic<unsigned> seen{0};
-        const unsigned bit = splits == 1 ? 1u : 2u;
-        if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-            GGML_LOG_WARN("expert-token-tiles: tokens=%lld local_experts=%lld output_rows=%lld splits=%u weight_type=%s swiglu=%d\n",
-                    (long long) n_tokens, (long long) src0->ne[2], (long long) src0->ne[1], splits,
-                    ggml_type_name(src0->type), int(swiglu));
-        }
-    }
-    static const bool legacy = false;
+
     const int64_t tasks = src0->ne[2] + n_tokens * dst->ne[1] / TM;
-    const int compact_experts = !legacy && splits > 1 && tasks <= 65535 && tasks < src0->ne[2]*splits ? (int)src0->ne[2] : 0;
+    const int compact_experts = (splits > 1) && tasks <= 65535 && tasks < src0->ne[2]*splits ? (int)src0->ne[2] : 0;
     const dim3 grid((unsigned) (src0->ne[1] / BN), (unsigned) (compact_experts ? tasks : src0->ne[2]), compact_experts ? 1u : splits);
     const dim3 block(NT);
 
@@ -613,7 +612,7 @@ bool ggml_cuda_fused_expert_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_ten
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(),
-            expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1,                    false,
+            expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1,  false,
             lut, stream);
         CUDA_CHECK(cudaGetLastError());
     }

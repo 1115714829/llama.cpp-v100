@@ -1,4 +1,3 @@
-// Portions from 1Cat-vLLM and SGLang-V100; see licenses/LICENSE-1Cat-vLLM (Apache-2.0).
 #include "allreduce-push.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -65,9 +64,9 @@ static __device__ __forceinline__ uint16_t ggml_cuda_ar_push_to_half(const float
     return h == GGML_CUDA_AR_PUSH_SENTINEL_H ? GGML_CUDA_AR_PUSH_ESCAPE_H : h;
 }
 
-template <int nranks>
+template <int nranks, bool paired = false>
 static __global__ void __launch_bounds__(GGML_CUDA_AR_PUSH_THREADS, 1) ggml_cuda_ar_push_f32(
-        const ggml_cuda_ar_push_ptrs bufs, const float * input, float * output, const int rank, const int n_packs) {
+        const ggml_cuda_ar_push_ptrs bufs, const float * input, float * output, const int rank, const int n_packs, const int elements, float * other = nullptr, const int first_packs = 0) {
     char     * local  = bufs.ptrs[rank];
     uint32_t * epochs = reinterpret_cast<uint32_t *>(local);
     const uint32_t epoch = epochs[blockIdx.x];
@@ -76,7 +75,17 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_PUSH_THREADS, 1) ggml_cuda
     const int stride = gridDim.x * blockDim.x;
 
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_packs; i += stride) {
-        uint4 v = reinterpret_cast<const uint4 *>(input)[i];
+        const bool second = paired && i >= first_packs;
+        const int pos = second ? i - first_packs : i;
+        const int k = 4*pos;
+        uint4 v;
+        if (paired || k+4 <= elements) {
+            v = reinterpret_cast<const uint4 *>(second ? other : input)[pos];
+        } else {
+            v = make_uint4(__float_as_uint(input[k]),
+                k+1 < elements ? __float_as_uint(input[k+1]) : 0,
+                k+2 < elements ? __float_as_uint(input[k+2]) : 0, 0);
+        }
 
         if (v.x == GGML_CUDA_AR_PUSH_SENTINEL) { v.x = GGML_CUDA_AR_PUSH_ESCAPE; }
         if (v.y == GGML_CUDA_AR_PUSH_SENTINEL) { v.y = GGML_CUDA_AR_PUSH_ESCAPE; }
@@ -118,7 +127,16 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_PUSH_THREADS, 1) ggml_cuda
             sum.z += p.z;
             sum.w += p.w;
         }
-        reinterpret_cast<float4 *>(output)[i] = sum;
+        const bool second = paired && i >= first_packs;
+        const int pos = second ? i - first_packs : i;
+        const int k = 4*pos;
+        if (paired || k+4 <= elements) {
+            reinterpret_cast<float4 *>(second ? other : output)[pos] = sum;
+        } else {
+            output[k] = sum.x;
+            if (k+1 < elements) output[k+1] = sum.y;
+            if (k+2 < elements) output[k+2] = sum.z;
+        }
 
         const uint4 empty = make_uint4(GGML_CUDA_AR_PUSH_SENTINEL, GGML_CUDA_AR_PUSH_SENTINEL,
                                        GGML_CUDA_AR_PUSH_SENTINEL, GGML_CUDA_AR_PUSH_SENTINEL);
@@ -608,10 +626,10 @@ template <int nranks>
 static void ggml_cuda_ar_push_launch(
         const ggml_cuda_ar_push * ar,
         const ggml_cuda_ar_push_ptrs & bufs, const float * input, float * output,
-        const int rank, const int n_packs, const bool exact, cudaStream_t stream) {
+        const int rank, const int n_packs, const int elements, const bool exact, cudaStream_t stream) {
     if (exact) {
         ggml_cuda_ar_push_f32<nranks><<<GGML_CUDA_AR_PUSH_BLOCKS, GGML_CUDA_AR_PUSH_THREADS, 0, stream>>>(
-            bufs, input, output, rank, n_packs);
+            bufs, input, output, rank, n_packs, elements);
     } else if (nranks == 4 && ar->hier) {
         ggml_cuda_ar_push_f32_via_f16_hier<<<GGML_CUDA_AR_PUSH_BLOCKS, GGML_CUDA_AR_PUSH_THREADS, 0, stream>>>(
             bufs, input, output, rank, n_packs,
@@ -966,15 +984,9 @@ static bool ggml_cuda_ar_push_can_impl(const ggml_tensor * t, bool exact, int & 
         return false;
     }
 
-    if (exact) {
-        if (nbytes % 16 != 0) {
-            return false;
-        }
-        n_packs = (int) (nbytes / 16);
+    if (exact || ne % 8 != 0) {
+        n_packs = (int) ((ne + 3) / 4);
     } else {
-        if (ne % 8 != 0) {
-            return false;
-        }
         n_packs = (int) (ne / 8);
     }
     return true;
@@ -986,6 +998,50 @@ bool ggml_cuda_ar_push_can(const ggml_cuda_ar_push * ar, const ggml_tensor * t, 
     }
     int n_packs;
     return ggml_cuda_ar_push_can_impl(t, exact, n_packs);
+}
+
+bool ggml_cuda_ar_push_pair_can(const ggml_cuda_ar_push * ar, const ggml_tensor * a, const ggml_tensor * b) {
+    if (!ar || ar->hier || ar->n < 2 || ar->n > 4 || !ggml_cuda_ar_push_can(ar, a, true) || !ggml_cuda_ar_push_can(ar, b, true)) {
+        return false;
+    }
+    const size_t na = ggml_nbytes(a), nb = ggml_nbytes(b);
+    const auto pa = reinterpret_cast<uintptr_t>(a->data), pb = reinterpret_cast<uintptr_t>(b->data);
+    return na && nb && pa && pb && na % 16 == 0 && nb % 16 == 0 &&
+        na + nb <= GGML_CUDA_AR_PUSH_MAX_BYTES &&
+        (pa <= pb ? pb - pa >= na : pa - pb >= nb) &&
+        (a->flags & GGML_TENSOR_FLAG_COMPUTE) && (b->flags & GGML_TENSOR_FLAG_COMPUTE);
+}
+
+bool ggml_cuda_ar_push_pair_rank(ggml_cuda_ar_push * ar, ggml_backend_t backend, size_t rank,
+        ggml_tensor * a, ggml_tensor * b) {
+    GGML_ASSERT(ar && rank < ar->n && ggml_cuda_ar_push_pair_can(ar, a, b));
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    GGML_ASSERT(ctx->device == ar->devices[rank]);
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_ar_push_ptrs bufs = {};
+    for (size_t j = 0; j < ar->n; ++j) {
+        bufs.ptrs[j] = ar->bufs[j];
+    }
+    const int first = ggml_nbytes(a) / 16;
+    const int total = first + ggml_nbytes(b) / 16;
+    auto * dst = static_cast<float *>(a->data);
+    switch (ar->n) {
+        case 2:
+            ggml_cuda_ar_push_f32<2, true><<<GGML_CUDA_AR_PUSH_BLOCKS, GGML_CUDA_AR_PUSH_THREADS, 0, ctx->stream()>>>(
+                bufs, dst, dst, (int) rank, total, 0, static_cast<float *>(b->data), first);
+            break;
+        case 3:
+            ggml_cuda_ar_push_f32<3, true><<<GGML_CUDA_AR_PUSH_BLOCKS, GGML_CUDA_AR_PUSH_THREADS, 0, ctx->stream()>>>(
+                bufs, dst, dst, (int) rank, total, 0, static_cast<float *>(b->data), first);
+            break;
+        case 4:
+            ggml_cuda_ar_push_f32<4, true><<<GGML_CUDA_AR_PUSH_BLOCKS, GGML_CUDA_AR_PUSH_THREADS, 0, ctx->stream()>>>(
+                bufs, dst, dst, (int) rank, total, 0, static_cast<float *>(b->data), first);
+            break;
+        default: GGML_ABORT("unsupported exact push pair rank count");
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 static void ggml_cuda_ar_push_launch_rank(
@@ -1008,13 +1064,13 @@ static void ggml_cuda_ar_push_launch_rank(
     float       * output = static_cast<float *>(t->data);
 
     switch (ar->n) {
-        case 2: ggml_cuda_ar_push_launch<2>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
-        case 3: ggml_cuda_ar_push_launch<3>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
-        case 4: ggml_cuda_ar_push_launch<4>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
-        case 5: ggml_cuda_ar_push_launch<5>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
-        case 6: ggml_cuda_ar_push_launch<6>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
-        case 7: ggml_cuda_ar_push_launch<7>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
-        case 8: ggml_cuda_ar_push_launch<8>(ar, bufs, input, output, (int) rank, n_packs, exact, cuda_ctx->stream()); break;
+        case 2: ggml_cuda_ar_push_launch<2>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
+        case 3: ggml_cuda_ar_push_launch<3>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
+        case 4: ggml_cuda_ar_push_launch<4>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
+        case 5: ggml_cuda_ar_push_launch<5>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
+        case 6: ggml_cuda_ar_push_launch<6>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
+        case 7: ggml_cuda_ar_push_launch<7>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
+        case 8: ggml_cuda_ar_push_launch<8>(ar, bufs, input, output, (int) rank, n_packs, (int) ggml_nelements(t), exact || ggml_nelements(t)%8 != 0, cuda_ctx->stream()); break;
         default: GGML_ABORT("unsupported number of ranks: %zu", ar->n);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1071,7 +1127,15 @@ bool ggml_cuda_ar_push_allreduce(
     return true;
 }
 
-#else
+#else  
+
+bool ggml_cuda_ar_push_pair_can(const ggml_cuda_ar_push *, const ggml_tensor *, const ggml_tensor *) {
+    return false;
+}
+
+bool ggml_cuda_ar_push_pair_rank(ggml_cuda_ar_push *, ggml_backend_t, size_t, ggml_tensor *, ggml_tensor *) {
+    return false;
+}
 
 ggml_cuda_ar_push * ggml_cuda_ar_push_init(const int * devices, size_t n) {
     GGML_UNUSED(devices);
@@ -1119,4 +1183,4 @@ bool ggml_cuda_ar_push_allreduce_rank(
     return false;
 }
 
-#endif
+#endif  

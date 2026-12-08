@@ -75,4 +75,4 @@ inline bool walk_eagle(bytes source, size_t width, eagle_view & out) {
     out = {pos, row};
     return true;
 }
-}
+}  

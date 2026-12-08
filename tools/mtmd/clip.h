@@ -50,7 +50,6 @@ struct clip_context_params {
     bool use_gpu;
     ggml_backend_dev_t device;
 
-
     const ggml_backend_dev_t * devices;
     int32_t n_devices;
     enum clip_flash_attn_type flash_attn_type;

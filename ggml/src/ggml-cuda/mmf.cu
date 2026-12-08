@@ -3,6 +3,7 @@
 #include "mmid.cuh"
 #include "ggml-cuda-expert.cuh"
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 static __forceinline__ int mmf_get_rows_per_block(const int cc) {
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         return MMF_ROWS_PER_BLOCK_CDNA;
@@ -10,7 +11,7 @@ static __forceinline__ int mmf_get_rows_per_block(const int cc) {
         return MMF_ROWS_PER_BLOCK;
     }
 }
-
+#endif
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
@@ -59,6 +60,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_dev;
     ggml_cuda_pool_alloc<int32_t> tile_spec_cursor;
 
+    // For MUL_MAT_ID the memory layout is different than for MUL_MAT:
     const int64_t ncols_dst          = ids ? ne2  : ne1;
     const int64_t nchannels_dst      = ids ? ne1 : ne2;
 
@@ -69,6 +71,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     int64_t stride_channel_y         = ids ? s11  : s12;
     int64_t nchannels_y              = ids ? ne11 : ne12;
 
+    //mul_mat_id: handle broadcast
     if (ids && nchannels_y == 1) {
         stride_channel_y = 0;
         nchannels_y      = ids->ne[0];
@@ -106,7 +109,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 
         ggml_cuda_launch_mm_ids_helper(ids_d, ids_src_compact_dev.get(), ids_dst_compact_dev.get(),
             expert_bounds_dev.get(), expert_fill_dev.get(), static_cast<int>(n_experts), static_cast<int>(n_tokens),
-            static_cast<int>(n_expert_used), static_cast<int>(ne11), si1, sis1,                     false,
+            static_cast<int>(n_expert_used), static_cast<int>(ne11), si1, sis1, /*write_inverse =*/ false,
             lut, ctx.stream());
         CUDA_CHECK(cudaGetLastError());
 
@@ -125,9 +128,13 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         ids_info_ptr = &ids_info;
     }
 
-    const int device    = ggml_cuda_get_device();
-    const int cc        = ggml_cuda_info().devices[device].cc;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
     const int rows_per_block = mmf_get_rows_per_block(cc);
+#else
+    constexpr int rows_per_block = MMF_ROWS_PER_BLOCK;
+#endif
 
     switch (src0->type) {
         case GGML_TYPE_F32: {
@@ -174,19 +181,25 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
         return false;
     }
 
+    // Pointers not aligned to the size of half2/nv_bfloat162/float2 would result in a crash:
     for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
         if (src0_nb[i] % (2*ts) != 0) {
             return false;
         }
     }
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     if (src0_ne[1] % mmf_get_rows_per_block(cc) != 0) {
+#else
+    if (src0_ne[1] % MMF_ROWS_PER_BLOCK != 0) {
+#endif
         return false;
     }
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     if (GGML_CUDA_CC_IS_CDNA3(cc) && type == GGML_TYPE_BF16) {
         return false;
     }
-
+#endif
     if (mul_mat_id) {
         if (src0_ne[1] <= 1024 && src1_ncols > 512) {
             return false;
@@ -194,18 +207,22 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
             return false;
         }
     } else {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
         if (GGML_CUDA_CC_IS_RDNA3_0(cc) && src1_ncols > 8) {
             return false;
         } else if (GGML_CUDA_CC_IS_CDNA2(cc) && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
-
+            //TODO: truse CDNA2 as CDNA1, tune the perf when CDNA2 is available.
             return false;
         } else if (GGML_CUDA_CC_IS_CDNA1(cc) && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
             return false;
-        } else if (src1_ncols > 16) {
+        } else
+#endif
+        if (src1_ncols > 16) {
             return false;
         }
     }
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     switch (type) {
         case GGML_TYPE_F32:
             return ampere_mma_available(cc) || amd_mfma_available(cc);
@@ -216,4 +233,7 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
         default:
             return false;
     }
+#else
+    return type == GGML_TYPE_F16 && volta_mma_available(cc);
+#endif
 }

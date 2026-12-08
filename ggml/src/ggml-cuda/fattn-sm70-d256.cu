@@ -1,5 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 the llama.cpp authors
 // SPDX-License-Identifier: MIT
+//
+// SM70 (Volta) D256 Split-D prefill attention, host side: dispatch predicate,
+// scratch layout, K/V dequant (F16 read in place, Q8_0 or Q4_0 mirrored to f16),
+// Q staging, mask pre-scan, kernel launch and O scatter. Device kernel
+// provenance: fattn-sm70-d256-kernel.cuh.
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -1322,4 +1327,4 @@ void ggml_cuda_flash_attn_ext_sm70_d256(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif  

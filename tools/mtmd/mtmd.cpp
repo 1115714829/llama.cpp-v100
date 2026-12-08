@@ -228,7 +228,6 @@ enum mtmd_pos_type {
     MTMD_POS_TYPE_COUNT,     // for validation
 };
 
-
 struct mtmd_image_tokens {
     uint32_t nx = 0; // number of tokens in x direction
     uint32_t ny = 0; // number of tokens in y direction
@@ -498,7 +497,7 @@ mtmd_context_params mtmd_context_params_default() {
     mtmd_context_params params {
         /* use_gpu           */ true,
         /* device            */ nullptr,
-        /* devices           */ nullptr,
+          nullptr,
         0,
         /* print_timings     */ true,
         /* n_threads         */ 4,
@@ -612,7 +611,7 @@ struct mtmd_context {
         clip_context_params ctx_clip_params {
             /* use_gpu           */ ctx_params.use_gpu,
             /* device            */ ctx_params.device,
-            /* devices           */ ctx_params.devices,
+              ctx_params.devices,
             ctx_params.n_devices,
             /* flash_attn_type   */ mtmd_get_clip_flash_attn_type(ctx_params.flash_attn_type),
             /* image_min_tokens  */ ctx_params.image_min_tokens,

@@ -55,7 +55,7 @@ namespace testing {
 struct fault {
     stage where;
     unsigned occurrence;
-    int sys_errno;
+    int sys_errno;        
     size_t short_count;
 };
 struct event {
@@ -99,7 +99,7 @@ public:
     GGML_SAFE_IO_MEMBER status write_at(uint64_t offset, const void * data, size_t length) noexcept;
     GGML_SAFE_IO_MEMBER status finish() noexcept;
     GGML_SAFE_IO_MEMBER status finish_pack() noexcept;
-    GGML_SAFE_IO_MEMBER bool handoff_pack_lock(reader & target) noexcept;
+    GGML_SAFE_IO_MEMBER bool shared_cell(reader & target) noexcept;
     GGML_SAFE_IO_MEMBER status cancel() noexcept;
     GGML_SAFE_IO_MEMBER status result() const noexcept;
 
@@ -156,8 +156,9 @@ public:
 
     GGML_SAFE_IO_MEMBER status open(const char * path, uint64_t resident_bound = 0,
                                     bool direct = false) noexcept;
+
     GGML_SAFE_IO_MEMBER status open_pack(const char * path, uint64_t length, uint64_t token,
-                                         bool writer_handoff = false) noexcept;
+                                         bool writer_exchange = false, uint64_t direct_extent = 0) noexcept;
     GGML_SAFE_IO_MEMBER status open_manifest(const char * path, uint64_t bound, uint64_t token) noexcept;
     GGML_SAFE_IO_MEMBER uint64_t pack_token() const noexcept;
 
@@ -175,12 +176,14 @@ public:
     GGML_SAFE_IO_MEMBER int detach_fd() noexcept;
 
     GGML_SAFE_IO_MEMBER size_t alignment() const noexcept;
+
+    GGML_SAFE_IO_MEMBER bool is_direct() const noexcept;
     GGML_SAFE_IO_MEMBER uint64_t size() const noexcept;
     GGML_SAFE_IO_MEMBER bool qualified() const noexcept;
     GGML_SAFE_IO_MEMBER bool matches_path(const char * path, int held_fd) noexcept;
 
 private:
-    status open_impl(const char *, uint64_t, bool, uint64_t, bool manifest = false) noexcept;
+    status open_impl(const char *, uint64_t, bool, uint64_t, bool manifest = false, uint64_t direct_extent = 0) noexcept;
     friend class writer;
     int pack_name_lock_ = -1;
     static const unsigned max_maps = 8;
@@ -188,9 +191,9 @@ private:
     uint64_t authority_token_ = 0;
     uint64_t authority_bytes_ = 0;
     status s_;
-    int fd_ = -1;
+    int fd_ = -1;           
     bool fd_owned_ = false;
-    bool direct_ = false;
+    bool direct_ = false;   
     int64_t pid_ = 0;
     uint64_t size_ = 0;
     size_t alignment_ = 1;
@@ -224,6 +227,6 @@ struct access {
 }
 #endif
 
-}
+}  
 
 #undef GGML_SAFE_IO_MEMBER

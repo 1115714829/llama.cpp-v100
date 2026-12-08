@@ -1,4 +1,3 @@
-// Portions from Strata and its AC922 fork; Copyright (c) 2026 Niko1221 and the Strata contributors (MIT); see licenses/LICENSE-strata.
 #pragma once
 
 #include "common.cuh"
@@ -23,6 +22,8 @@ struct ggml_cuda_expert_table {
     size_t      stage_size = 0;
     bool        has_host   = false;
     bool        has_stage  = false;
+
+    bool        has_disk   = false;
     int         tensor_id  = -1;
 
     bool        uniform     = false;
@@ -87,7 +88,7 @@ int ggml_cuda_expert_residency(const ggml_tensor * weight, int32_t * out);
 
 const char * ggml_backend_cuda_expert_buffer_type_name(ggml_backend_buffer_type_t buft);
 
-void ggml_cuda_expert_set_budget(ggml_backend_buffer_type_t buft, size_t slot_bytes, size_t stage_bytes, size_t borrow_bytes);
+void ggml_cuda_expert_set_budget(ggml_backend_buffer_type_t buft, size_t slot_bytes, size_t stage_bytes, size_t first_range);
 
 void ggml_cuda_expert_record_plan(ggml_backend_buffer_type_t buft, size_t slot_bytes, size_t host_bytes);
 

@@ -914,7 +914,6 @@ static common_chat_tool quoted_unquoted_tool{
     })",
 };
 
-
 static common_chat_tool tool_2req_4opt{
     /* .name = */ "tool_2req_4opt",
     /* .description = */ "Tool with 2 required and 4 optional params",
@@ -2292,7 +2291,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 { "edit", "{\"filename\": \"foo.c\", \"oldString\": \"#iclunde\", \"newString\": \"#include\\n\"}", {} },
             })
             .run();
-
 
         // test code that starts with indent
         tst.test(
@@ -5653,7 +5651,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
-
     // Apertus-8B-Instruct tests - FUNC_NAME_AS_KEY format
     // Format: <|tools_prefix|>[{"function_name": {...arguments...}}]<|tools_suffix|>
     {
@@ -6782,7 +6779,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
 
-
         // Unsolicited tool calls. There is no good way to handle these, so we return empty content.
 
         // Builtin function - recipient in role
@@ -7887,6 +7883,48 @@ static void test_chat_session() {
     }
 }
 
+static void test_qwen4_chat_session() {
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user };
+    inputs.tools            = { special_function_tool };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        assert_equals(std::string("<|im_start|>assistant\n<think>"), session.generation_prompt());
+        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(session.thinking_end_tags()).dump());
+        bool found_tool_delimiter = false;
+        for (const auto & d : session.message_delimiters().delimiters) {
+            found_tool_delimiter |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool\n";
+        }
+        assert_equals(true, found_tool_delimiter);
+        const std::string output = "Thinking</think>Answer."
+            "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>";
+        for (size_t i = 0; i < output.size(); i += 3) {
+            session.feed(common_chat_input(output.substr(i, 3)));
+        }
+        assert_msg_equals(simple_assist_msg("Answer.", "Thinking", "special_function", "{\"arg1\":1}"), session.finish());
+    }
+    {
+        inputs.enable_thinking = false;
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), session.generation_prompt());
+        session.feed(common_chat_input("Answer."));
+        assert_msg_equals(simple_assist_msg("Answer.", ""), session.finish());
+    }
+    {
+        common_chat_templates_inputs cont;
+        cont.messages = { message_user, message_assist_prefill_content };
+        cont.add_generation_prompt = false;
+        cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+        cont.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        common_chat_session session(tmpls.get(), nullptr, cont);
+        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "),
+                session.generation_prompt());
+    }
+}
+
 static void test_reasoning_budget_tokens_per_request() {
     LOG_DBG("%s\n", __func__);
     // Use Qwen3 template which has <think>...</think> reasoning markers.
@@ -8135,6 +8173,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_chat_session();
+        test_qwen4_chat_session();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);

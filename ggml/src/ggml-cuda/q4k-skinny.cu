@@ -1,4 +1,10 @@
-// Portions from 1Cat-vLLM, v100-skinny and haohervchb/sglang-V100; see licenses/LICENSE-1Cat-vLLM and licenses/LICENSE-v100-skinny.
+// Q2_K/Q3_K/Q4_K/Q5_K/Q6_K skinny GEMM for sm_70 (Volta).
+//
+// Design follows the QPN8 execution layout of q8-skinny.cu (itself adapted from 1Cat-vLLM
+// fp8_qpn8_sm70.cu, Apache-2.0) and the int4 scale/bias folding of 1Cat's awq_qpn_m1_sm70.cu
+// and ninfer-v100's q4 Volta kernels. The QPN8 layout is derived from dnv2003/v100-skinny
+// (MIT) and its block-scale adaptation in haohervchb/sglang-V100. See licenses/LICENSE-v100-skinny in
+// the repository root, and q4k-skinny.cuh for the repacked weight layout.
 
 #include "common.cuh"
 #include "convert.cuh"
@@ -98,6 +104,28 @@ template <> struct qskinny_codec<GGML_TYPE_Q4_K> {
         return rec;
     }
 
+    static __device__ __forceinline__ void unpack_block(const meta_t meta, const qskinny_code recs[16], uint8_t * block) {
+        *reinterpret_cast<meta_t *>(block) = meta;
+        uint8_t * qs = block + 16;
+#pragma unroll
+        for (int sb = 0; sb < 4; ++sb) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g_lo = sb * 4 + h;
+                const int g_hi = sb * 4 + 2 + h;
+                union { uint8_t b[16]; uint4 v; } u;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int slot = qpn8_physical_k(j);
+                    const unsigned lo = qskinny_code_get(recs[g_lo], 4 * slot, 4);
+                    const unsigned hi = qskinny_code_get(recs[g_hi], 4 * slot, 4);
+                    u.b[j] = (uint8_t) (lo | (hi << 4));
+                }
+                *reinterpret_cast<uint4 *>(qs + 32 * sb + 16 * h) = u.v;
+            }
+        }
+    }
+
     static __device__ __forceinline__ uint8_t meta_byte(const uint4 meta, const int i) {
 
         const unsigned word = i < 4 ? meta.y : i < 8 ? meta.z : meta.w;
@@ -120,12 +148,12 @@ template <> struct qskinny_codec<GGML_TYPE_Q4_K> {
         const unsigned ry = (unsigned) (rec.lo >> 32);
 
         const unsigned pairs[4] = {
-            __byte_perm(rx, 0, 0x0200),
-            __byte_perm(rx, 0, 0x0301),
-            __byte_perm(ry, 0, 0x0200),
-            __byte_perm(ry, 0, 0x0301),
+            __byte_perm(rx, 0, 0x0200),   
+            __byte_perm(rx, 0, 0x0301),   
+            __byte_perm(ry, 0, 0x0200),   
+            __byte_perm(ry, 0, 0x0301),   
         };
-        const unsigned offset_bits = 0x64006400u;
+        const unsigned offset_bits = 0x64006400u;  
         const half2 offset = *reinterpret_cast<const half2 *>(&offset_bits);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -218,6 +246,30 @@ template <> struct qskinny_codec<GGML_TYPE_Q5_K> {
         return rec;
     }
 
+    static __device__ __forceinline__ void unpack_block(const meta_t meta, const qskinny_code recs[16], uint8_t * block) {
+        *reinterpret_cast<meta_t *>(block) = meta;
+        uint8_t * qh = block + 16;
+        uint8_t * ql = block + 48;
+#pragma unroll
+        for (int b = 0; b < 32; ++b) qh[b] = 0;
+#pragma unroll
+        for (int b = 0; b < 128; ++b) ql[b] = 0;
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const int sb       = g >> 1;
+            const int ql_base  = 32 * (g >> 2) + ((g & 1) ? 16 : 0);
+            const int ql_shift = (g & 2) ? 4 : 0;
+            const int qh_base  = 16 * (g & 1);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int slot = qpn8_physical_k(j);
+                const unsigned code = qskinny_code_get(recs[g], 5 * slot, 5);
+                ql[ql_base + j] |= (uint8_t) ((code & 0xF) << ql_shift);
+                qh[qh_base + j] |= (uint8_t) (((code >> 4) & 1) << sb);
+            }
+        }
+    }
+
     static __device__ __forceinline__ void decode(const qskinny_code records[2], const meta_t meta,
                                                   const int sub_block, half2 out[16]) {
         uint8_t sc, m;
@@ -229,7 +281,7 @@ template <> struct qskinny_codec<GGML_TYPE_Q5_K> {
 
         const half2 scale2 = __float2half2_rn(dall * (float) sc);
         const half2 bias2  = __float2half2_rn(-dmin * (float) m);
-        const unsigned offset_bits = 0x64006400u;
+        const unsigned offset_bits = 0x64006400u;  
         const half2 offset = *reinterpret_cast<const half2 *>(&offset_bits);
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -320,11 +372,34 @@ template <> struct qskinny_codec<GGML_TYPE_Q6_K> {
         return rec;
     }
 
+    static __device__ __forceinline__ void unpack_block(const meta_t meta, const qskinny_code recs[16], uint8_t * block) {
+        uint8_t * ql = block;
+        uint8_t * qh = block + 128;
+#pragma unroll
+        for (int b = 0; b < 192; ++b) block[b] = 0;
+        store_meta(meta, block + 192);
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const int sb       = g >> 1;
+            const int ql_base  = 32 * (sb & 1) + 16 * (g & 1) + 64 * (sb >> 2);
+            const int ql_shift = (sb & 2) ? 4 : 0;
+            const int qh_base  = 16 * (g & 1) + 32 * (sb >> 2);
+            const int qh_shift = 2 * (sb & 3);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int slot = qpn8_physical_k(j);
+                const unsigned code = qskinny_code_get(recs[g], 6 * slot, 6);
+                ql[ql_base + j] |= (uint8_t) ((code & 0xF) << ql_shift);
+                qh[qh_base + j] |= (uint8_t) (((code >> 4) & 3) << qh_shift);
+            }
+        }
+    }
+
     static __device__ __forceinline__ void decode(const qskinny_code records[2], const meta_t meta,
                                                   const int sub_block, half2 out[16]) {
         const float d = __half2float(__ushort_as_half(meta.d));
 
-        const unsigned offset_bits = 0x64206420u;
+        const unsigned offset_bits = 0x64206420u;  
         const half2 offset = *reinterpret_cast<const half2 *>(&offset_bits);
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -414,11 +489,35 @@ template <> struct qskinny_codec<GGML_TYPE_Q2_K> {
         return rec;
     }
 
+    static __device__ __forceinline__ void unpack_block(const meta_t meta, const qskinny_code recs[16], uint8_t * block) {
+        unsigned * w = reinterpret_cast<unsigned *>(block);
+        w[0] = (unsigned) meta.s_lo;
+        w[1] = (unsigned) (meta.s_lo >> 32);
+        w[2] = (unsigned) meta.s_hi;
+        w[3] = (unsigned) (meta.s_hi >> 32);
+        *reinterpret_cast<unsigned *>(block + 80) = meta.dm;
+        uint8_t * qs = block + 16;
+#pragma unroll
+        for (int b = 0; b < 64; ++b) qs[b] = 0;
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const int sb       = g >> 1;
+            const int qs_base  = 32 * (sb >> 2) + 16 * (g & 1);
+            const int qs_shift = 2 * (sb & 3);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int slot = qpn8_physical_k(j);
+                const unsigned code = qskinny_code_get(recs[g], 2 * slot, 2);
+                qs[qs_base + j] |= (uint8_t) (code << qs_shift);
+            }
+        }
+    }
+
     static __device__ __forceinline__ void decode(const qskinny_code records[2], const meta_t meta,
                                                   const int sub_block, half2 out[16]) {
         const float dall = __half2float(__ushort_as_half((unsigned short) meta.dm));
         const float dmin = __half2float(__ushort_as_half((unsigned short) (meta.dm >> 16)));
-        const unsigned offset_bits = 0x64006400u;
+        const unsigned offset_bits = 0x64006400u;  
         const half2 offset = *reinterpret_cast<const half2 *>(&offset_bits);
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -514,11 +613,33 @@ template <> struct qskinny_codec<GGML_TYPE_Q3_K> {
         return rec;
     }
 
+    static __device__ __forceinline__ void unpack_block(const meta_t meta, const qskinny_code recs[16], uint8_t * block) {
+        uint8_t * hmask = block;
+        uint8_t * qs    = block + 32;
+#pragma unroll
+        for (int b = 0; b < 96; ++b) block[b] = 0;
+        store_meta(meta, block + 96);
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const int sb       = g >> 1;
+            const int qs_base  = 32 * (sb >> 2) + 16 * (g & 1);
+            const int qs_shift = 2 * (sb & 3);
+            const int hm_base  = 16 * (g & 1);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int slot = qpn8_physical_k(j);
+                const unsigned code = qskinny_code_get(recs[g], 3 * slot, 3);
+                qs[qs_base + j]    |= (uint8_t) ((code & 3) << qs_shift);
+                hmask[hm_base + j] |= (uint8_t) (((code >> 2) & 1) << sb);
+            }
+        }
+    }
+
     static __device__ __forceinline__ void decode(const qskinny_code records[2], const meta_t meta,
                                                   const int sub_block, half2 out[16]) {
         const float d_all = __half2float(__ushort_as_half((unsigned short) (meta.s_hi >> 32)));
 
-        const unsigned offset_bits = 0x64086408u;
+        const unsigned offset_bits = 0x64086408u;  
         const half2 offset = *reinterpret_cast<const half2 *>(&offset_bits);
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -566,16 +687,15 @@ __global__ void qskinny_repack_kernel(const uint8_t * __restrict__ src, uint8_t 
     const int blocks_k = k >> 8;
     const int tile = tile0 + blockIdx.x;
     uint8_t * codes_tile = codes + (size_t) blockIdx.x * 32 * (k >> 4) * codec::record_bytes;
-    for (int i = threadIdx.x; i < 32 * blocks_k; i += blockDim.x) {
-        const int row = i / blocks_k;
-        const int kb  = i - row * blocks_k;
-        const uint8_t * block = src + ((size_t) blockIdx.x * 32 + row) * blocks_k * codec::block_bytes
-                                         + (size_t) kb * codec::block_bytes;
-        const int lane = qpn8_lane_from_col(row & 31);
-
+    const int lane   = (int) (threadIdx.x & 31u);
+    const int warp   = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int row    = qpn8_col_from_lane(lane);
+    const uint8_t * row_src = src + ((size_t) blockIdx.x * 32 + row) * (size_t) blocks_k * codec::block_bytes;
+    for (int kb = (int) blockIdx.y * nwarps + warp; kb < blocks_k; kb += (int) gridDim.y * nwarps) {
+        const uint8_t * block = row_src + (size_t) kb * codec::block_bytes;
         codec::store_meta(codec::pack_meta(block),
                           meta + ((size_t) kb * n + (size_t) tile * 32 + lane) * codec::meta_bytes);
-
 #pragma unroll
         for (int g = 0; g < 16; ++g) {
             codec::store_record(codec::pack_record(block, g),
@@ -585,6 +705,37 @@ __global__ void qskinny_repack_kernel(const uint8_t * __restrict__ src, uint8_t 
 #else
     NO_DEVICE_CODE;
     GGML_UNUSED_VARS(src, codes, meta, n, k, tile0);
+#endif
+}
+
+template <ggml_type T>
+__global__ void qskinny_unpack_kernel(const uint8_t * __restrict__ codes, const uint8_t * __restrict__ meta,
+                                      uint8_t * __restrict__ dst, int n, int k, int tile0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using codec = qskinny_codec<T>;
+    const int blocks_k = k >> 8;
+    const int tile = tile0 + blockIdx.x;
+    const uint8_t * codes_tile = codes + (size_t) blockIdx.x * 32 * (k >> 4) * codec::record_bytes;
+    const int lane   = (int) (threadIdx.x & 31u);
+    const int warp   = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int row    = qpn8_col_from_lane(lane);
+    uint8_t * row_dst = dst + ((size_t) blockIdx.x * 32 + row) * (size_t) blocks_k * codec::block_bytes;
+    for (int kb = (int) blockIdx.y * nwarps + warp; kb < blocks_k; kb += (int) gridDim.y * nwarps) {
+        uint8_t * block = row_dst + (size_t) kb * codec::block_bytes;
+        const typename codec::meta_t m = codec::load_meta(
+            meta + ((size_t) kb * n + (size_t) tile * 32 + lane) * codec::meta_bytes);
+        qskinny_code recs[16];
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const uint8_t * rp = codes_tile + (((size_t) kb * 16 + g) * 32 + lane) * codec::record_bytes;
+            recs[g] = codec::load_record(reinterpret_cast<const typename codec::record_t *>(rp));
+        }
+        codec::unpack_block(m, recs, block);
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, meta, dst, n, k, tile0);
 #endif
 }
 
@@ -650,7 +801,8 @@ __global__ void qskinny_to_f16_kernel(half * __restrict__ output, const uint8_t 
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
 template <ggml_type T, int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>
-__global__ void q4k_skinny_kernel(
+__global__ void __launch_bounds__(32 * SplitK, RowTiles == 1 ? 2 : 1)
+q4k_skinny_kernel(
     const uint8_t * __restrict__ codes, const half * __restrict__ input,
     float * __restrict__ output, int n, int k, int m) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
@@ -701,7 +853,7 @@ __global__ void q4k_skinny_kernel(
         }
 
         const int group = sub_block << 1;
-        const qskinny_code records[2] = {
+        const qskinny_code records[2] = {  
             codec::load_record(code_ptr + (size_t) (group + 0) * 32),
             codec::load_record(code_ptr + (size_t) (group + 1) * 32),
         };
@@ -879,7 +1031,7 @@ q4k_skinny_multi_kernel(const q4k_skinny_multi_params p) {
         }
 
         const int group = sub_block << 1;
-        const qskinny_code records[2] = {
+        const qskinny_code records[2] = {  
             codec::load_record(code_ptr + (size_t) (group + 0) * 32),
             codec::load_record(code_ptr + (size_t) (group + 1) * 32),
         };
@@ -1040,7 +1192,7 @@ q4k_skinny_gated_kernel(
             }
 
             const int group = sub_block << 1;
-            const qskinny_code records[2] = {
+            const qskinny_code records[2] = {  
                 codec::load_record(code_ptr + (size_t) (group + 0) * 32),
                 codec::load_record(code_ptr + (size_t) (group + 1) * 32),
             };
@@ -1342,7 +1494,7 @@ __global__ void q4k_skinny_m32_kernel(
             }
 
             const int group = sub_block << 1;
-            const qskinny_code records[2] = {
+            const qskinny_code records[2] = {  
                 codec::load_record(code_ptr + (size_t) (group + 0) * 32),
                 codec::load_record(code_ptr + (size_t) (group + 1) * 32),
             };
@@ -1504,7 +1656,7 @@ bool ggml_cuda_q4k_skinny_mul_mat_gated(ggml_backend_cuda_context & ctx, const g
             !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
             src1->ne[2] != 1 || src1->ne[3] != 1 ||
             dst->ne[0] != n || dst->ne[1] != m || dst->ne[2] != 1 || dst->ne[3] != 1 ||
-            m < 1 || m > 64) {
+            m < 1 || m > 64) {  
         return false;
     }
 
@@ -1546,7 +1698,7 @@ bool ggml_cuda_q4k_skinny_mul_mat_multi(ggml_backend_cuda_context & ctx,
     const int64_t k = src0s[0]->ne[0];
     const int64_t m = src1->ne[1];
     if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
-            src1->ne[2] != 1 || src1->ne[3] != 1 || m < 1 || m > 64) {
+            src1->ne[2] != 1 || src1->ne[3] != 1 || m < 1 || m > 64) {  
         return false;
     }
 
@@ -1599,7 +1751,7 @@ bool ggml_cuda_q4k_skinny_mul_mat_multi(ggml_backend_cuda_context & ctx,
     return true;
 }
 
-#endif
+#endif  
 
 bool ggml_cuda_q4k_skinny_is_repacked(const ggml_tensor * t) {
     return t->extra == (const void *) &q4k_skinny_marker;
@@ -1627,10 +1779,9 @@ bool ggml_cuda_q4k_skinny_can_repack(const ggml_tensor * t) {
     if (t->buffer == nullptr || ggml_backend_buffer_get_type(t->buffer) != ggml_backend_cuda_buffer_type(ggml_cuda_get_device())) {
         return false;
     }
+
+    if (ggml_backend_cuda_repack_blocks(t)) return false;
     if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        return false;
-    }
-    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_VOLTA) {
         return false;
     }
     if (!ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1) {
@@ -1648,7 +1799,8 @@ bool ggml_cuda_q4k_skinny_can_repack(const ggml_tensor * t) {
 template <ggml_type T>
 static void q4k_skinny_repack_tiles(const void * staging, uint8_t * codes, uint8_t * meta,
                                     int n, int k, int t0, int t1, cudaStream_t stream) {
-    qskinny_repack_kernel<T><<<(unsigned) (t1 - t0), 256, 0, stream>>>(
+    const unsigned grid_y = (unsigned) std::max<int>(1, ((k >> 8) + 7) / 8);
+    qskinny_repack_kernel<T><<<dim3((unsigned) (t1 - t0), grid_y), 256, 0, stream>>>(
         (const uint8_t *) staging, codes, meta, n, k, t0);
 }
 
@@ -1666,12 +1818,10 @@ static void q4k_skinny_repack_tiles_dispatch(ggml_type type, const void * stagin
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_q4k_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t) {
+static void q4k_skinny_sizes(const ggml_tensor * t, size_t & tile_src_bytes, size_t & tile_dst_bytes,
+                             size_t & meta_total, size_t & codes_total) {
     const int64_t k = t->ne[0];
     const int64_t n = t->ne[1];
-    const int64_t ntiles = n / 32;
-    GGML_ASSERT(k >= 256 && ntiles >= 1);
-
     const size_t record_bytes = t->type == GGML_TYPE_Q2_K ? 4  :
                                 t->type == GGML_TYPE_Q3_K ? 6  :
                                 t->type == GGML_TYPE_Q5_K ? 10 :
@@ -1679,28 +1829,29 @@ void ggml_cuda_q4k_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_t
     const size_t meta_bytes = t->type == GGML_TYPE_Q2_K ? 20 :
                               t->type == GGML_TYPE_Q3_K ? 14 :
                               t->type == GGML_TYPE_Q6_K ? 18 : 16;
-    const size_t tile_src_bytes = (size_t) k * (16 * record_bytes + meta_bytes) / 8;
-    const size_t tile_dst_bytes = 2 * record_bytes * (size_t) k;
-    const size_t meta_total = (size_t) n * k * meta_bytes / 256;
-    const size_t codes_total = (size_t) n * k * record_bytes / 16;
+    tile_src_bytes = (size_t) k * (16 * record_bytes + meta_bytes) / 8;
+    tile_dst_bytes = 2 * record_bytes * (size_t) k;
+    meta_total     = (size_t) n * k * meta_bytes / 256;
+    codes_total    = (size_t) n * k * record_bytes / 16;
+}
 
-    constexpr size_t staging_max = 32ull * 1024 * 1024;
-    size_t tiles_per_chunk = staging_max / tile_src_bytes;
-    if (tiles_per_chunk < 1) {
-        tiles_per_chunk = 1;
+static bool q4k_skinny_repack_using(cudaStream_t stream, ggml_tensor * t,
+                                    void * staging, size_t staging_cap,
+                                    void * meta_tmp, size_t meta_cap) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    GGML_ASSERT(k >= 256 && ntiles >= 1);
+    size_t tile_src_bytes = 0, tile_dst_bytes = 0, meta_total = 0, codes_total = 0;
+    q4k_skinny_sizes(t, tile_src_bytes, tile_dst_bytes, meta_total, codes_total);
+    if (!staging || !meta_tmp || staging_cap < tile_src_bytes || meta_cap < meta_total) {
+        return false;
     }
+    size_t tiles_per_chunk = staging_cap / tile_src_bytes;
     if (tiles_per_chunk > (size_t) ntiles) {
         tiles_per_chunk = (size_t) ntiles;
     }
-
-    cudaStream_t stream = ctx.stream();
     uint8_t * data = (uint8_t *) t->data;
-
-    void * staging = nullptr;
-    void * meta_tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&staging, tiles_per_chunk * tile_src_bytes));
-    CUDA_CHECK(cudaMalloc(&meta_tmp, meta_total));
-
     for (int64_t t0 = 0; t0 < ntiles; t0 += (int64_t) tiles_per_chunk) {
         const int64_t t1 = std::min(t0 + (int64_t) tiles_per_chunk, ntiles);
         CUDA_CHECK(cudaMemcpyAsync(staging, data + t0 * tile_src_bytes, (t1 - t0) * tile_src_bytes,
@@ -1710,12 +1861,245 @@ void ggml_cuda_q4k_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_t
     }
     CUDA_CHECK(cudaMemcpyAsync(data + codes_total, meta_tmp, meta_total,
                                cudaMemcpyDeviceToDevice, stream));
+    t->extra = &q4k_skinny_marker;
+    return true;
+}
+
+static bool q4k_skinny_repack_self_staged(cudaStream_t stream, ggml_tensor * t) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    GGML_ASSERT(k >= 256 && ntiles >= 1);
+    size_t tile_src_bytes = 0, tile_dst_bytes = 0, meta_total = 0, codes_total = 0;
+    q4k_skinny_sizes(t, tile_src_bytes, tile_dst_bytes, meta_total, codes_total);
+
+    constexpr size_t staging_max = 8ull * 1024 * 1024;
+    size_t tiles_per_chunk = staging_max / tile_src_bytes;
+    if (tiles_per_chunk < 1) {
+        tiles_per_chunk = 1;
+    }
+    if (tiles_per_chunk > (size_t) ntiles) {
+        tiles_per_chunk = (size_t) ntiles;
+    }
+    const size_t staging_bytes = tiles_per_chunk * tile_src_bytes;
+
+    void * staging = nullptr;
+    void * meta_tmp = nullptr;
+    if (cudaMalloc(&staging, staging_bytes) != cudaSuccess ||
+            cudaMalloc(&meta_tmp, meta_total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (staging) (void) cudaFree(staging);
+        if (meta_tmp) (void) cudaFree(meta_tmp);
+        return false;
+    }
+
+    const bool ok = q4k_skinny_repack_using(stream, t, staging, staging_bytes, meta_tmp, meta_total);
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaFree(staging));
     CUDA_CHECK(cudaFree(meta_tmp));
+    return ok;
+}
 
-    t->extra = &q4k_skinny_marker;
+void ggml_cuda_q4k_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t) {
+    (void) q4k_skinny_repack_self_staged(ctx.stream(), t);
+}
+
+bool ggml_cuda_q4k_skinny_repack_ext(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    if (!t || ggml_cuda_q4k_skinny_is_repacked(t)) {
+        return true;
+    }
+    if (!ggml_cuda_q4k_skinny_can_repack(t)) {
+        return false;
+    }
+    size_t tile_src = 0, tile_dst = 0, meta_total = 0, codes_total = 0;
+    q4k_skinny_sizes(t, tile_src, tile_dst, meta_total, codes_total);
+    const size_t total_bytes = codes_total + meta_total;
+    if (ext_buf && ext_bytes >= total_bytes) {
+        uint8_t * data = (uint8_t *) t->data;
+        uint8_t * dst_codes = (uint8_t *) ext_buf;
+        uint8_t * dst_meta  = dst_codes + codes_total;
+        const int64_t k = t->ne[0];
+        const int64_t n = t->ne[1];
+        q4k_skinny_repack_tiles_dispatch(t->type, data, dst_codes, dst_meta,
+                                         (int) n, (int) k, 0, (int) (n / 32), stream);
+        CUDA_CHECK(cudaMemcpyAsync(data, dst_codes, total_bytes, cudaMemcpyDeviceToDevice, stream));
+        t->extra = &q4k_skinny_marker;
+    } else {
+        const size_t meta_aligned = (meta_total + 255) & ~size_t(255);
+        if (ext_buf && meta_aligned < ext_bytes && ext_bytes - meta_aligned >= tile_src) {
+
+            void * meta_tmp = ext_buf;
+            void * staging  = (uint8_t *) ext_buf + meta_aligned;
+            const size_t staging_cap = ext_bytes - meta_aligned;
+            if (!q4k_skinny_repack_using(stream, t, staging, staging_cap, meta_tmp, meta_total)) {
+                return false;
+            }
+        } else {
+
+            GGML_LOG_WARN("%s: q4k layout repack scratch too small (ext_bytes=%zu, meta=%zu, tile=%zu), using a self-allocated scratch buffer\n",
+                          t->name, ext_bytes, meta_total, tile_src);
+            if (!q4k_skinny_repack_self_staged(stream, t)) {
+                return false;
+            }
+        }
+    }
+    if (sync) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    return true;
+}
+
+template <ggml_type T>
+static void q4k_skinny_unpack_tiles(const void * staging, const uint8_t * meta, uint8_t * dst,
+                                    int n, int k, int t0, int t1, cudaStream_t stream) {
+    const unsigned grid_y = (unsigned) std::max<int>(1, ((k >> 8) + 7) / 8);
+    qskinny_unpack_kernel<T><<<dim3((unsigned) (t1 - t0), grid_y), 256, 0, stream>>>(
+        (const uint8_t *) staging, meta, dst, n, k, t0);
+}
+
+static void q4k_skinny_unpack_tiles_dispatch(ggml_type type, const void * staging, const uint8_t * meta,
+                                             uint8_t * dst, int n, int k, int t0, int t1,
+                                             cudaStream_t stream) {
+    switch (type) {
+        case GGML_TYPE_Q2_K: q4k_skinny_unpack_tiles<GGML_TYPE_Q2_K>(staging, meta, dst, n, k, t0, t1, stream); break;
+        case GGML_TYPE_Q3_K: q4k_skinny_unpack_tiles<GGML_TYPE_Q3_K>(staging, meta, dst, n, k, t0, t1, stream); break;
+        case GGML_TYPE_Q4_K: q4k_skinny_unpack_tiles<GGML_TYPE_Q4_K>(staging, meta, dst, n, k, t0, t1, stream); break;
+        case GGML_TYPE_Q5_K: q4k_skinny_unpack_tiles<GGML_TYPE_Q5_K>(staging, meta, dst, n, k, t0, t1, stream); break;
+        case GGML_TYPE_Q6_K: q4k_skinny_unpack_tiles<GGML_TYPE_Q6_K>(staging, meta, dst, n, k, t0, t1, stream); break;
+        default: GGML_ASSERT(!"q4k skinny unpack: unknown type");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool q4k_skinny_unpack_using(cudaStream_t stream, ggml_tensor * t,
+                                    void * staging, size_t staging_cap,
+                                    void * meta_tmp, size_t meta_cap) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    const size_t record_bytes = t->type == GGML_TYPE_Q2_K ? 4  :
+                                t->type == GGML_TYPE_Q3_K ? 6  :
+                                t->type == GGML_TYPE_Q5_K ? 10 :
+                                t->type == GGML_TYPE_Q6_K ? 12 : 8;
+    const size_t meta_bytes = t->type == GGML_TYPE_Q2_K ? 20 :
+                              t->type == GGML_TYPE_Q3_K ? 14 :
+                              t->type == GGML_TYPE_Q6_K ? 18 : 16;
+    const size_t tile_src_bytes = (size_t) k * (16 * record_bytes + meta_bytes) / 8;
+    const size_t tile_dst_bytes = 2 * record_bytes * (size_t) k;
+    const size_t meta_total     = (size_t) n * k * meta_bytes / 256;
+    const size_t codes_total    = (size_t) n * k * record_bytes / 16;
+    if (!staging || !meta_tmp || staging_cap < tile_dst_bytes || meta_cap < meta_total) {
+        return false;
+    }
+    const size_t tiles_per_chunk = std::min<size_t>((size_t) ntiles, staging_cap / tile_dst_bytes);
+    auto * data = static_cast<uint8_t *>(t->data);
+
+    CUDA_CHECK(cudaMemcpyAsync(meta_tmp, data + codes_total, meta_total, cudaMemcpyDeviceToDevice, stream));
+    for (int64_t t1 = ntiles; t1 > 0; ) {
+        const int64_t t0 = std::max<int64_t>(0, t1 - (int64_t) tiles_per_chunk);
+        CUDA_CHECK(cudaMemcpyAsync(staging, data + (size_t) t0 * tile_dst_bytes, (size_t) (t1 - t0) * tile_dst_bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+        q4k_skinny_unpack_tiles_dispatch(t->type, staging, (const uint8_t *) meta_tmp,
+                                         data + (size_t) t0 * tile_src_bytes,
+                                         (int) n, (int) k, (int) t0, (int) t1, stream);
+        t1 = t0;
+    }
+    return true;
+}
+
+static bool q4k_skinny_unpack_self_staged(cudaStream_t stream, ggml_tensor * t) {
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    const size_t record_bytes = t->type == GGML_TYPE_Q2_K ? 4  :
+                                t->type == GGML_TYPE_Q3_K ? 6  :
+                                t->type == GGML_TYPE_Q5_K ? 10 :
+                                t->type == GGML_TYPE_Q6_K ? 12 : 8;
+    const size_t meta_bytes = t->type == GGML_TYPE_Q2_K ? 20 :
+                              t->type == GGML_TYPE_Q3_K ? 14 :
+                              t->type == GGML_TYPE_Q6_K ? 18 : 16;
+    const size_t tile_dst_bytes = 2 * record_bytes * (size_t) k;
+    const size_t meta_total     = (size_t) n * k * meta_bytes / 256;
+
+    constexpr size_t staging_max = 8ull * 1024 * 1024;
+    size_t tiles_per_chunk = staging_max / tile_dst_bytes;
+    if (tiles_per_chunk < 1) {
+        tiles_per_chunk = 1;
+    }
+    if (tiles_per_chunk > (size_t) ntiles) {
+        tiles_per_chunk = (size_t) ntiles;
+    }
+    const size_t staging_bytes = tiles_per_chunk * tile_dst_bytes;
+
+    void * staging = nullptr;
+    void * meta_tmp = nullptr;
+    if (cudaMalloc(&staging, staging_bytes) != cudaSuccess ||
+            cudaMalloc(&meta_tmp, meta_total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (staging) (void) cudaFree(staging);
+        if (meta_tmp) (void) cudaFree(meta_tmp);
+        return false;
+    }
+
+    const bool ok = q4k_skinny_unpack_using(stream, t, staging, staging_bytes, meta_tmp, meta_total);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(staging));
+    CUDA_CHECK(cudaFree(meta_tmp));
+    return ok;
+}
+
+bool ggml_cuda_q4k_skinny_unpack_inplace(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    if (!t || !ggml_cuda_q4k_skinny_is_repacked(t)) {
+        return true;
+    }
+    const int64_t k = t->ne[0];
+    const int64_t n = t->ne[1];
+    const int64_t ntiles = n / 32;
+    if (k < 256 || (k % 256) != 0 || (n % 32) != 0 || ntiles < 1 || !t->data) {
+        return false;
+    }
+    const size_t record_bytes = t->type == GGML_TYPE_Q2_K ? 4  :
+                                t->type == GGML_TYPE_Q3_K ? 6  :
+                                t->type == GGML_TYPE_Q5_K ? 10 :
+                                t->type == GGML_TYPE_Q6_K ? 12 : 8;
+    const size_t meta_bytes = t->type == GGML_TYPE_Q2_K ? 20 :
+                              t->type == GGML_TYPE_Q3_K ? 14 :
+                              t->type == GGML_TYPE_Q6_K ? 18 : 16;
+    const size_t tile_dst_bytes = 2 * record_bytes * (size_t) k;
+    const size_t meta_total     = (size_t) n * k * meta_bytes / 256;
+    const size_t codes_total    = (size_t) n * k * record_bytes / 16;
+    const size_t total_bytes    = codes_total + meta_total;
+    auto * data = static_cast<uint8_t *>(t->data);
+
+    if (ext_buf && ext_bytes >= total_bytes) {
+        q4k_skinny_unpack_tiles_dispatch(t->type, data, data + codes_total,
+                                         static_cast<uint8_t *>(ext_buf),
+                                         (int) n, (int) k, 0, (int) ntiles, stream);
+        CUDA_CHECK(cudaMemcpyAsync(data, ext_buf, total_bytes, cudaMemcpyDeviceToDevice, stream));
+    } else {
+        const size_t meta_aligned   = (meta_total + 255) & ~size_t(255);
+        if (ext_buf && meta_aligned < ext_bytes && ext_bytes - meta_aligned >= tile_dst_bytes) {
+
+            void * meta_tmp = ext_buf;
+            void * staging = static_cast<uint8_t *>(ext_buf) + meta_aligned;
+            const size_t staging_cap = ext_bytes - meta_aligned;
+            if (!q4k_skinny_unpack_using(stream, t, staging, staging_cap, meta_tmp, meta_total)) {
+                return false;
+            }
+        } else {
+
+            GGML_LOG_WARN("%s: q4k layout unpack scratch too small (ext_bytes=%zu, meta=%zu, tile=%zu), using a self-allocated scratch buffer\n",
+                          t->name, ext_bytes, meta_total, tile_dst_bytes);
+            if (!q4k_skinny_unpack_self_staged(stream, t)) {
+                return false;
+            }
+        }
+    }
+    if (sync) CUDA_CHECK(cudaStreamSynchronize(stream));
+    t->extra = nullptr;
+    return true;
 }
 
 void ggml_cuda_q4k_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
@@ -1770,9 +2154,59 @@ void ggml_cuda_q4k_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
 
-    for (ggml_tensor * t : candidates) {
-        ggml_cuda_q4k_skinny_repack_inplace(ctx, t);
+    if (candidates.empty()) {
+        return;
     }
+    constexpr size_t staging_max = 8ull * 1024 * 1024;
+    size_t max_staging = 0;
+    size_t max_meta    = 0;
+    for (ggml_tensor * t : candidates) {
+        size_t tile_src = 0, tile_dst = 0, meta_total = 0, codes_total = 0;
+        q4k_skinny_sizes(t, tile_src, tile_dst, meta_total, codes_total);
+        const size_t ntiles   = (size_t) (t->ne[1] / 32);
+        const size_t need_stg = std::min(ntiles * tile_src, std::max(staging_max, tile_src));
+        max_staging = std::max(max_staging, need_stg);
+        max_meta    = std::max(max_meta, meta_total);
+    }
+    void * shared_staging = nullptr;
+    void * shared_meta    = nullptr;
+    if (cudaMalloc(&shared_staging, max_staging) != cudaSuccess) {
+        (void) cudaGetLastError();
+        shared_staging = nullptr;
+        max_staging = 0;
+    }
+    if (shared_staging && cudaMalloc(&shared_meta, max_meta) != cudaSuccess) {
+        (void) cudaGetLastError();
+        shared_meta = nullptr;
+        size_t small_meta = 0;
+        for (ggml_tensor * t : candidates) {
+            size_t tile_src = 0, tile_dst = 0, meta_total = 0, codes_total = 0;
+            q4k_skinny_sizes(t, tile_src, tile_dst, meta_total, codes_total);
+            if (meta_total <= 8ull * 1024 * 1024) {
+                small_meta = std::max(small_meta, meta_total);
+            }
+        }
+        max_meta = small_meta;
+        if (max_meta > 0 && cudaMalloc(&shared_meta, max_meta) != cudaSuccess) {
+            (void) cudaGetLastError();
+            shared_meta = nullptr;
+            max_meta = 0;
+        }
+    }
+    bool used_shared = false;
+    cudaStream_t stream = ctx.stream();
+    for (ggml_tensor * t : candidates) {
+        if (q4k_skinny_repack_using(stream, t, shared_staging, max_staging, shared_meta, max_meta)) {
+            used_shared = true;
+        } else {
+            ggml_cuda_q4k_skinny_repack_inplace(ctx, t);
+        }
+    }
+    if (used_shared) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    if (shared_staging) CUDA_CHECK(cudaFree(shared_staging));
+    if (shared_meta)    CUDA_CHECK(cudaFree(shared_meta));
 }
 
 void ggml_cuda_q4k_skinny_to_f16(const ggml_tensor * src0, half * dst, cudaStream_t stream) {
@@ -1792,11 +2226,21 @@ void ggml_cuda_q4k_skinny_to_f16(const ggml_tensor * src0, half * dst, cudaStrea
     CUDA_CHECK(cudaGetLastError());
 }
 
-#else
+#else  
 
 void ggml_cuda_q4k_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_tensor * t) {
     GGML_UNUSED(ctx);
     GGML_UNUSED(t);
+}
+
+bool ggml_cuda_q4k_skinny_repack_ext(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    GGML_UNUSED_VARS(t, ext_buf, ext_bytes, sync, stream);
+    return false;
+}
+
+bool ggml_cuda_q4k_skinny_unpack_inplace(ggml_tensor * t, void * ext_buf, size_t ext_bytes, bool sync, cudaStream_t stream) {
+    GGML_UNUSED_VARS(t, ext_buf, ext_bytes, sync, stream);
+    return true;
 }
 
 void ggml_cuda_q4k_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
@@ -1819,4 +2263,4 @@ void ggml_cuda_q4k_skinny_to_f16(const ggml_tensor * src0, half * dst, cudaStrea
     GGML_UNUSED(stream);
 }
 
-#endif
+#endif  

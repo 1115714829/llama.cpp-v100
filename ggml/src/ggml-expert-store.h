@@ -1,4 +1,3 @@
-// Portions from Strata and its AC922 fork; Copyright (c) 2026 Niko1221 and the Strata contributors (MIT); see licenses/LICENSE-strata.
 #pragma once
 
 #include "ggml.h"
@@ -15,8 +14,14 @@
 
 #define GGML_EXPERT_STORE_ALIGN 256
 
+#define GGML_EXPERT_STORE_PACK_ALIGN 4096
+
 static inline size_t ggml_expert_store_align_up(size_t v, size_t align) {
     return (v + align - 1) / align * align;
+}
+
+static inline size_t ggml_expert_store_pack_stride(size_t stride) {
+    return ggml_expert_store_align_up(stride, GGML_EXPERT_STORE_PACK_ALIGN);
 }
 
 static inline uint64_t ggml_expert_store_mul_div_floor(uint64_t a, uint64_t b, uint64_t c) {
@@ -94,6 +99,8 @@ struct ggml_expert_store_backend {
 
     void   (*write_file)(void * user, int64_t file_id, int64_t offset, const void * src, size_t size) = nullptr;
     void * (*file_base)(void * user, int64_t file_id) = nullptr;
+
+    bool skip_host_arena = false;
 };
 
 struct ggml_expert_store_tensor {
@@ -115,8 +122,9 @@ struct ggml_expert_store_tensor {
 
     int64_t n_tail       = 0;
     char *  tail_dev     = nullptr;
-    std::vector<int64_t> tail_experts;
-    int64_t file_id      = -1;
+    std::vector<int64_t> current_cell;
+
+    const ggml_expert_store_tensor * host_owner = nullptr;
     std::vector<int64_t> file_offset;
     int64_t host_used    = 0;
     int64_t load_bytes   = 0;
@@ -127,6 +135,24 @@ struct ggml_expert_store_tensor {
     char * host_host  = nullptr;
     char * host_dev   = nullptr;
     char ** table_host = nullptr;
+
+    bool bind_host_slice(size_t expert, const ggml_expert_store_tensor & owner, size_t source, char * mapped_base) {
+        if (&owner == this || owner.host_owner || !owner.host_host || !mapped_base || !stride ||
+                owner.stride != stride || owner.blob_bytes != blob_bytes || owner.host_used < 0 ||
+                expert >= residency.size() || expert >= host_offset.size() ||
+                source >= owner.residency.size() || source >= owner.host_offset.size() ||
+                residency[expert] != GGML_EXPERT_STORE_INVALID || owner.residency[source] != GGML_EXPERT_STORE_INVALID ||
+                !table_host || table_host[expert] || (host_owner && host_owner != &owner) ||
+                (host_dev && host_dev != mapped_base) || (!host_owner && host_host)) return false;
+        const int64_t offset = owner.host_offset[source];
+        if (offset < 0 || offset > owner.host_used || stride > size_t(owner.host_used - offset)) return false;
+        host_owner = &owner;
+        host_host = owner.host_host;
+        host_dev = mapped_base;
+        host_offset[expert] = offset;
+        table_host[expert] = mapped_base + size_t(offset);
+        return true;
+    }
 
     std::vector<char *> slot_addr;
 
@@ -188,7 +214,7 @@ GGML_API void ggml_expert_store_free(ggml_expert_store * store);
 extern "C" {
 #endif
 
-#define GGML_EXPERT_BATCH_THRESHOLD 4096
+#define GGML_EXPERT_MODE_B_MIN_TOKENS 4096
 
 GGML_API void ggml_expert_store_set_profile(const char * path);
 
@@ -263,10 +289,12 @@ struct ggml_expert_store_placement {
 
     std::vector<int64_t> n_disk;
     std::vector<std::vector<int64_t>> disk_experts;
+
+    std::vector<int64_t> disk_stride;
     int64_t disk_bytes = 0;
 
     std::vector<int64_t> n_tail;
-    std::vector<std::vector<int64_t>> tail_experts;
+    std::vector<std::vector<int64_t>> current_cell;
     std::vector<std::vector<int64_t>> next_rank;
     int64_t tail_bytes = 0;
 
@@ -279,7 +307,7 @@ struct ggml_expert_store_placement {
 GGML_API void ggml_expert_store_plan(
         const ggml_expert_store_plan_tensor * tensors, size_t n_tensors,
         const int * devices, int n_devices,
-        int64_t slot_budget, int64_t borrow_budget, const char * profile_path,
+        int64_t slot_budget, int64_t prefill_reserve_bytes, const char * profile_path,
         ggml_expert_store_placement * placement);
 
 GGML_API void ggml_expert_store_compute_assignment(
@@ -341,7 +369,7 @@ GGML_API int ggml_expert_store_add_tensor(
         const int64_t * slot_experts, int64_t n_slot,
         int64_t host_budget,
         const int64_t * disk_experts, int64_t n_disk,
-        const int64_t * tail_experts = nullptr, int64_t n_tail = 0, char * tail_dev = nullptr);
+        const int64_t * current_cell = nullptr, int64_t n_tail = 0, char * tail_dev = nullptr);
 
 GGML_API void ggml_expert_store_write(
         ggml_expert_store * store, int tensor_id,

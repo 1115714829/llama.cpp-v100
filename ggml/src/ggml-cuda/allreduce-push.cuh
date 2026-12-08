@@ -1,4 +1,3 @@
-// Portions from 1Cat-vLLM and SGLang-V100; see licenses/LICENSE-1Cat-vLLM (Apache-2.0).
 #pragma once
 
 #include "common.cuh"
@@ -29,3 +28,6 @@ bool ggml_cuda_ar_push_allreduce_rank(
     size_t              rank,
     ggml_tensor       * t,
     bool                exact);
+
+bool ggml_cuda_ar_push_pair_can(const ggml_cuda_ar_push *, const ggml_tensor *, const ggml_tensor *);
+bool ggml_cuda_ar_push_pair_rank(ggml_cuda_ar_push *, ggml_backend_t, size_t, ggml_tensor *, ggml_tensor *);

@@ -1,5 +1,3 @@
-
-
 #include "arg.h"
 #include "common.h"
 #include "log.h"
@@ -55,7 +53,7 @@ static bool moe_route_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
 
-    const int64_t n_ids     = t->ne[0]; // n_expert_used
+    const int64_t n_ids     = t->ne[0];  
     const int64_t n_tokens  = t->ne[1];
 
     if (t->type != GGML_TYPE_I32) {

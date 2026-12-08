@@ -58,7 +58,7 @@ struct ggml_cuda_fp8_sm70_counters {
 };
 struct ggml_cuda_fp8_sm70_report {
     size_t workspace_bytes;
-    uint64_t gemm_calls;
+    uint64_t gemm_calls;  
     cudaError_t cuda_status;
     cublasStatus_t cublas_status;
 };

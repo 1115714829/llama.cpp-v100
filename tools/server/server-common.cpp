@@ -1589,7 +1589,6 @@ json format_response_rerank(
     return res;
 }
 
-
 //
 // other utils
 //

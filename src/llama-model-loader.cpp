@@ -2,6 +2,7 @@
 
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-safe-io.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
@@ -82,6 +83,8 @@ const char * llama_ftype_name(llama_ftype ftype) {
 
 #undef LLAMA_FTYPE_PREFIX
 
+// return a list of splits for a given path
+// for example, given "<name>-00002-of-00004.gguf", returns list of all 4 splits
 static std::vector<std::string> llama_get_list_splits(const std::string & path, const int idx, const int n_split) {
     std::vector<std::string> paths;
     std::string split_prefix;
@@ -203,7 +206,7 @@ namespace GGUFMeta {
                         LLAMA_LOG_INFO("%s\n", ovrd->val_str);
                     } break;
                     default:
-
+                        // Shouldn't be possible to end up here, but just in case...
                         throw std::runtime_error(
                             format("Unsupported attempt to override %s type for metadata key %s\n",
                                 override_type_to_str(ovrd->tag), ovrd->key));
@@ -456,6 +459,7 @@ namespace GGUFMeta {
         return found;
     }
 
+    // get array of n <= N_MAX elements, or a single element repeated n times
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
         const int kid = gguf_find_key(metadata, key.c_str());
@@ -513,6 +517,7 @@ namespace GGUFMeta {
             return false;
         }
 
+        // throw and error if type is an array
         if (gguf_get_kv_type(metadata, id) == GGUF_TYPE_ARRAY) {
             if (required) {
                 throw std::runtime_error(format("expected scalar, found array for key: %s", key.c_str()));
@@ -523,6 +528,7 @@ namespace GGUFMeta {
         return get_key(key, result, required);
     }
 
+    // TODO: this is not very clever - figure out something better
     template bool llama_model_loader::get_key_or_arr<std::array<int,      4>>  (enum llm_kv kid, std::array<int,      4>   & result, uint32_t n, bool required);
     template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
@@ -649,11 +655,11 @@ llama_model_loader::llama_model_loader(
     };
 
     if (!fname.empty()) {
-
+        // Load the main GGUF
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
-                             true,
-                             &ctx,
+            /*.no_alloc = */ true,
+            /*.ctx      = */ &ctx,
         };
 
         open_weight(fname);
@@ -669,9 +675,12 @@ llama_model_loader::llama_model_loader(
         file_names.push_back(fname);
         contexts.emplace_back(ctx);
 
+        // Save tensors data offset of the main file.
+        // For subsidiary files, `meta` tensor data offset must not be used,
+        // so we build a unified tensors index for weights.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
-
+            // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
             }
@@ -682,8 +691,9 @@ llama_model_loader::llama_model_loader(
         uint16_t n_split = 0;
         get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
 
+        // Load additional GGML contexts
         if (n_split > 1) {
-
+            // make sure the main file is loaded first
             uint16_t idx = 0;
             const std::string kv_split_no = llm_kv(LLM_KV_SPLIT_NO);
             get_key(kv_split_no, idx);
@@ -691,10 +701,12 @@ llama_model_loader::llama_model_loader(
                 throw std::runtime_error(format("illegal split file idx: %d (file: %s), model must be loaded with the first split", idx, fname.c_str()));
             }
 
+            // generate list of splits if needed
             if (splits.empty()) {
                 splits = llama_get_list_splits(fname, idx, n_split);
             }
 
+            // in case user give a custom list of splits, check if it matches the expected number
             if (n_split != (uint16_t)splits.size()) {
                 throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %d", splits.size(), n_split));
             }
@@ -703,12 +715,13 @@ llama_model_loader::llama_model_loader(
                 LLAMA_LOG_INFO("%s: loading additional %d GGUFs\n", __func__, n_split);
             }
 
+            // load other splits
             for (idx = 1; idx < n_split; idx++) {
                 const char * fname_split = splits[idx].c_str();
 
                 struct gguf_init_params split_params = {
-                                     true,
-                                     &ctx,
+                    /*.no_alloc = */ true,
+                    /*.ctx      = */ &ctx,
                 };
                 open_weight(fname_split);
                 gguf_context_ptr ctx_gguf { read_fields(*files.back(), split_params) };
@@ -716,6 +729,7 @@ llama_model_loader::llama_model_loader(
                     throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
                 }
 
+                // check idx
                 {
                     const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
                     if (kid < 0) {
@@ -730,9 +744,10 @@ llama_model_loader::llama_model_loader(
                 file_names.push_back(fname_split);
                 contexts.emplace_back(ctx);
 
+                // Save tensors data offset info of the shard.
                 for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                     std::string tensor_name = std::string(cur->name);
-
+                    // make sure there is no duplicated tensor names
                     if (weights_map.find(tensor_name) != weights_map.end()) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
@@ -744,6 +759,7 @@ llama_model_loader::llama_model_loader(
 
             get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), n_tensors);
 
+            // sanity check
             {
                 const int n_tensors_loaded = (int) weights_map.size();
                 if (n_tensors != n_tensors_loaded) {
@@ -759,8 +775,8 @@ llama_model_loader::llama_model_loader(
     } else if (file != nullptr) {
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
-                             true,
-                             &ctx,
+            /*.no_alloc = */ true,
+            /*.ctx      = */ &ctx,
         };
 
         metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
@@ -769,6 +785,7 @@ llama_model_loader::llama_model_loader(
             throw std::runtime_error(format("%s: failed to load model from file pointer", __func__));
         }
 
+        // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
         const size_t tensor_align = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
         if (use_mmap && gguf_get_data_offset(metadata) % tensor_align != 0) {
             throw std::runtime_error(format("%s: GGUF data section at file offset %zu is not %zu byte aligned, cannot mmap",
@@ -782,9 +799,10 @@ llama_model_loader::llama_model_loader(
         file_names.push_back(std::string());
         contexts.emplace_back(ctx);
 
+        // Save tensors data offset info of the main file.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
-
+            // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
             }
@@ -872,6 +890,7 @@ llama_model_loader::llama_model_loader(
                 } break;
         }
 
+        // this is a way to mark that we have "guessed" the file type
         ftype = (llama_ftype) (ftype | LLAMA_FTYPE_GUESSED);
 
         {
@@ -901,6 +920,7 @@ llama_model_loader::llama_model_loader(
             LLAMA_LOG_INFO("%s: - kv %3d: %42s %-16s = %s\n", __func__, i, name, type_name.c_str(), value.c_str());
         }
 
+        // print type counts
         for (auto & kv : n_type) {
             if (kv.second == 0) {
                 continue;
@@ -936,6 +956,47 @@ const llama_model_loader::llama_tensor_weight * llama_model_loader::get_weight(c
     }
 
     return nullptr;
+}
+
+void llama_model_loader::split_weight_rows(const std::string & source, const std::string & first, const std::string & second,
+        int64_t columns, int64_t first_rows, int64_t second_rows) {
+    const auto it = weights_map.find(source);
+    if (it == weights_map.end()) {
+        return;
+    }
+    if (first.size() >= GGML_MAX_NAME || second.size() >= GGML_MAX_NAME ||
+            first == second || weights_map.count(first) || weights_map.count(second)) {
+        throw std::runtime_error(format("ambiguous row partition for tensor '%s'", source.c_str()));
+    }
+
+    const auto weight = it->second;
+    const auto * meta = weight.tensor;
+    if (columns <= 0 || meta->ne[0] != columns || first_rows <= 0 || first_rows >= meta->ne[1] ||
+            second_rows <= 0 || meta->ne[1] - first_rows != second_rows || meta->ne[2] != 1 || meta->ne[3] != 1 ||
+            !ggml_is_contiguous(meta)) {
+        throw std::runtime_error(format("invalid row partition for tensor '%s'", source.c_str()));
+    }
+    const size_t row_size = ggml_row_size(meta->type, columns);
+    const size_t bytes = ggml_nbytes(meta);
+    if (row_size == 0 || bytes % row_size != 0 || bytes / row_size != uint64_t(meta->ne[1])) {
+        throw std::runtime_error(format("invalid row byte coverage for tensor '%s'", source.c_str()));
+    }
+
+    auto add = [&](const std::string & name, int64_t rows, size_t byte_offset) {
+        auto & slice = weight_row_slices.emplace_back(*meta);
+        ggml_set_name(&slice, name.c_str());
+        slice.ne[1] = rows;
+        slice.nb[2] = row_size * size_t(rows);
+        slice.nb[3] = slice.nb[2];
+        auto piece = weight;
+        piece.offs += byte_offset;
+        piece.tensor = &slice;
+        weights_map.emplace(name, piece);
+    };
+    add(first, first_rows, 0);
+    add(second, second_rows, row_size * size_t(first_rows));
+    weights_map.erase(it);
+    ++n_tensors;
 }
 
 const llama_model_loader::llama_tensor_weight & llama_model_loader::require_weight(const char * name) const {
@@ -979,7 +1040,7 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     bool is_ok = true;
 
     if (allow_reshape) {
-
+        // check total number of elements only
         const int64_t ncur = ggml_nelements(cur);
         int64_t nexp = 1;
         for (size_t i = 0; i < ne.size(); ++i) {
@@ -1027,6 +1088,7 @@ bool llama_model_loader::is_type_converted(const struct ggml_tensor * tensor) co
     return weight != nullptr && weight->tensor->type != tensor->type;
 }
 
+// checks if the weight tensor can be used with the specified buffer type and device
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
 
@@ -1035,9 +1097,9 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     }
 
     ggml_init_params params = {
-                          ggml_tensor_overhead()*8,
-                          NULL,
-                          true,
+        /*.mem_size   =*/ ggml_tensor_overhead()*8,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr { ggml_init(params) };
     if (!ctx_ptr) {
@@ -1060,7 +1122,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
-
+                // Used for either MoE expert routing or embedded adapter routing
                 const int n_ids_used = hparams.router_layer >= 0 ? 1 : hparams.n_expert_used_max();
                 GGML_ASSERT(n_ids_used > 0);
                 ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
@@ -1112,7 +1174,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             } break;
         case GGML_OP_SSM_SCAN:
             {
-
+                // w is ssm_a, which is used to distinguish Mamba-1 and Mamba-2
                 const int64_t d_state      = w->ne[0] == 1 ? hparams.ssm_d_state : w->ne[0];
                 const int64_t n_head       = w->ne[1];
                 const int64_t head_dim     = hparams.ssm_d_inner / n_head;
@@ -1125,11 +1187,11 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * B   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_seq_tokens, n_seqs);
                 ggml_tensor * C   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_seq_tokens, n_seqs);
                 ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
-                op_tensor = ggml_ssm_scan(ctx, s, x, dt, w, B, C, ids,       1);
+                op_tensor = ggml_ssm_scan(ctx, s, x, dt, w, B, C, ids, /*K=*/1);
             } break;
         case GGML_OP_RWKV_WKV6:
             {
-
+                // FIXME
                 const int64_t S = 123;
                 const int64_t H = 123;
                 const int64_t n_tokens = 123;
@@ -1156,6 +1218,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             GGML_ABORT("%s: missing test for op %s for tensor %s", __func__, ggml_op_name(op), w->name);
     }
 
+    // create a temporary dummy buffer for the weight so that supports_op can check the buffer type
     GGML_ASSERT(w->buffer == nullptr);
     w->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
     bool op_supported = ggml_backend_dev_supports_op(dev, op_tensor);
@@ -1165,6 +1228,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     return op_supported;
 }
 
+// find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
@@ -1214,6 +1278,7 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
@@ -1256,7 +1321,7 @@ static bool llm_tensor_is_expert_weight(const LLM_TN_IMPL & tn) {
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 
-struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) {
+struct ggml_tensor * llama_model_loader::reserve_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) {
 
     if (tn.tensor != LLM_TENSOR_TOKEN_EMBD && tn.tensor != LLM_TENSOR_OUTPUT && tn.tensor != LLM_TENSOR_OUTPUT_NORM) {
         return nullptr;
@@ -1317,7 +1382,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
         const LLM_TN_IMPL * tn_src_gate, const LLM_TN_IMPL * tn_src_up) {
-
+    // set below, before buft_for_tensor() runs
     bool is_lazy = false;
     bool bf16_as_f16 = false;
     bool f32_as_bf16 = false;
@@ -1336,19 +1401,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
-
+            // one ggml context per buffer type
             int max_n_tensors = n_tensors;
-            max_n_tensors += 1;
-            max_n_tensors += hparams.n_layer()*2;
+            max_n_tensors += 1;                   // duplicated output tensor
+            max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
             if (files.empty()) {
-                max_n_tensors += hparams.n_layer()*256;
+                max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
             }
             const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
 
             ggml_init_params params = {
-                                  ctx_size,
-                                  NULL,
-                                  true,
+                /*.mem_size   =*/ ctx_size,
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
             };
 
             ggml_context * ctx = ggml_init(params);
@@ -1371,6 +1436,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             throw std::runtime_error(format("missing tensor '%s'", tn.str().c_str()));
         }
 
+        // some models use the token embedding tensor as the output, but since these are used in different layers and with different ops
+        // the tensor is duplicated
+        // to handle this, we check if the tensor is duplicated, and if so, we assume that it is being loaded as the output tensor
         llm_tensor tn_tensor = tn.tensor;
         if (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED)) {
             tn_tensor = LLM_TENSOR_OUTPUT;
@@ -1383,6 +1451,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             throw std::runtime_error(format("missing tensor info mapping for %s", tn.str().c_str()));
         }
 
+        // skip unused tensors
         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
 
             const size_t nbytes = ggml_nbytes(t_meta) * (f32_as_bf16 ? 2 : 1);
@@ -1394,6 +1463,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             return nullptr;
         }
 
+        // tensors with "bias" suffix are always used with GGML_OP_ADD or GGML_OP_ADD_ID;
+        // embedded-adapter ".lora_a"/".lora_b" tensors are always used with GGML_OP_MUL_MAT_ID
         ggml_op op;
         if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
             op = info.op == GGML_OP_MUL_MAT_ID ? GGML_OP_ADD_ID : GGML_OP_ADD;
@@ -1408,6 +1479,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             t_meta->type = GGML_TYPE_F16;
         }
 
+        // sanity checks
         if (info.layer == LLM_TENSOR_LAYER_INPUT || info.layer == LLM_TENSOR_LAYER_OUTPUT) {
             if (tn.bid != -1) {
                 GGML_ABORT("input/output layer tensor %s used with a layer number", tn.str().c_str());
@@ -1422,12 +1494,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             return lazy.buft();
         }
 
-        if (!bf16_as_f16 && tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & TENSOR_DUPLICATED) && embd.dev != nullptr) {
+        const bool shared_input_table = tn.tensor == LLM_TENSOR_TOKEN_EMBD ||
+                (ggml_normal_item() && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD);
+        if (!bf16_as_f16 && !f32_as_bf16 && shared_input_table && !(flags & TENSOR_DUPLICATED) && embd.dev != nullptr) {
             ggml_backend_buffer_type_t mapped = embd.buft();
             GGML_ASSERT(mapped != nullptr);
             return mapped;
         }
 
+        // select the buffer type for this tensor
         const buft_list_t * buft_list;
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
@@ -1446,13 +1521,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // check overrides
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
-
+                        // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
                         if (use_mmap) {
                             static std::once_flag once;
@@ -1488,6 +1564,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        // avoid using a host buffer when using mmap
         auto * buft_dev = ggml_backend_buft_get_device(buft);
         if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -1520,6 +1597,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             type = gguf_get_tensor_type(metadata, tid);
         }
 
+        // for tensors that are not required some of the dimensions can be invalid:
         if (flags & TENSOR_NOT_REQUIRED) {
             for (size_t dim = 0; dim < ne.size(); dim++) {
                 if (ne.begin()[dim] <= 0) {
@@ -1554,7 +1632,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return ret;
     }
 
-    if (ggml_tensor * shared = borrow_shared_tensor(tn, ne)) {
+    if (ggml_tensor * shared = reserve_shared_tensor(tn, ne)) {
         return shared;
     }
 
@@ -1578,7 +1656,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         tn_src_up->str().c_str(), llama_format_tensor_shape(src_up).c_str()));
         }
 
-        bf16_as_f16 = src_gate->type == GGML_TYPE_BF16 &&
+        bf16_as_f16 = !preserve_bf16_weights && src_gate->type == GGML_TYPE_BF16 &&
             (bf16_weights_as_f16(buft_list_input) || bf16_weights_as_f16(buft_list_output) || bf16_weights_as_f16(buft_list_layer));
 
         ggml_tensor t_meta;
@@ -1632,13 +1710,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    bf16_as_f16 = cur->type == GGML_TYPE_BF16 &&
+    bf16_as_f16 = !preserve_bf16_weights && cur->type == GGML_TYPE_BF16 &&
         (bf16_weights_as_f16(buft_list_input) || bf16_weights_as_f16(buft_list_output) || bf16_weights_as_f16(buft_list_layer));
 
     f32_as_bf16 = (flags & TENSOR_F32_AS_BF16) && cur->type == GGML_TYPE_F32;
 
     if (flags & TENSOR_READ_LAZY) {
 
+        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = !bf16_as_f16 && !f32_as_bf16 && lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
 
@@ -1674,6 +1753,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     ggml_context * ctx = ctx_for_buft(buft);
 
+    // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
         if (t) {
@@ -1724,7 +1804,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-
+    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
@@ -1756,6 +1836,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         }
     }
 
+    // compute the total size of all tensors for progress reporting
     for (const auto & it : weights_map) {
         size_data += ggml_nbytes(it.second.tensor);
     }
@@ -1763,6 +1844,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
 using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
 
+// merge a list of [first, last) ranges into a sorted, non-overlapping list
 static mapping_ranges merge_ranges(mapping_ranges ranges) {
     std::sort(ranges.begin(), ranges.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
 
@@ -1778,6 +1860,7 @@ static mapping_ranges merge_ranges(mapping_ranges ranges) {
     return res;
 }
 
+// subtract the sorted, non-overlapping ranges 'sub' from 'a'
 static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges & sub) {
     mapping_ranges res;
 
@@ -1803,6 +1886,8 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
     GGML_ASSERT(idx < mappings.size());
 
+    // data of this context, and data of the other contexts that share the same file
+    // a weight that is mapped in several contexts (e.g. the token embedding) is not foreign data
     std::unordered_set<const llama_tensor_weight *> own;
     mapping_ranges own_ranges;
     mapping_ranges other;
@@ -1904,7 +1989,7 @@ static llama_expert_layout llama_expert_layout_of(const ggml_tensor * cur, const
             n_layer, n_expert_table, n_dev));
     }
     for (int j = 0; j < n_dev; j++) {
-        const int cap = ggml_expert_assignment_cap(table, j);
+        const int cap = ggml_expert_assignment_layer_cap(table, layer, j);
         if ((int64_t) cap != (*dev_slices)[(size_t) j]) {
             throw std::runtime_error(format("%s: tensor '%s': device %d holds %" PRId64 " experts but the expert assignment "
                 "gives it %d; the tensor split is not the even expert split the assignment is built for", __func__, name, j,
@@ -2074,6 +2159,8 @@ bool llama_model_loader::load_all_data(
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
+    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
+    // NVMe raid configurations might require more / larger buffers.
     constexpr size_t n_buffers = 4;
 
     size_t alignment = 1;
@@ -2081,17 +2168,19 @@ bool llama_model_loader::load_all_data(
         alignment = std::max(file->read_alignment(), alignment);
     }
 
+    // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
     std::vector<void *> host_ptrs;
-    size_t buffer_idx = 0;
+    size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
         if (use_mmap || check_tensors) {
             return nullptr;
         }
-
+        // When not using mmaped io use async uploads from pinned memory to GPU memory.
+        // First determine if the backend supports the necessary features for async uploads.
         auto * buf = bufs.empty() ? nullptr : bufs[0];
         if (!buf) {
             LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
@@ -2127,6 +2216,7 @@ bool llama_model_loader::load_all_data(
             return nullptr;
         }
 
+        // If the backend is supported, create pinned memory buffers and events for synchronisation.
         for (size_t idx = 0; idx < n_buffers; ++idx) {
             auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
 
@@ -2190,6 +2280,8 @@ bool llama_model_loader::load_all_data(
         return is_mapped != nullptr && is_mapped(buft);
     };
 
+    // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
+    // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
     if (!use_mmap) {
         std::stable_sort(tensors.begin(), tensors.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
             const bool staged_a = a->buffer && !ggml_backend_buffer_is_host(a->buffer);
@@ -2269,7 +2361,7 @@ bool llama_model_loader::load_all_data(
 
         const auto * weight = get_weight(cur_name.c_str());
         if (weight == nullptr) {
-
+            // this can happen with split experts models
             continue;
         }
 
@@ -2375,6 +2467,7 @@ bool llama_model_loader::load_all_data(
             const auto & mapping = mappings.at(weight->idx);
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
+            // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
             for (const auto & buf : bufs) {
                 const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
@@ -2390,7 +2483,7 @@ bool llama_model_loader::load_all_data(
                 }));
             }
 
-            GGML_ASSERT(buf_mmap || cur->data);
+            GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
 
                 GGML_ASSERT(!(is_expert && layout.by_table));
@@ -2399,6 +2492,7 @@ bool llama_model_loader::load_all_data(
                             __func__, ggml_get_name(cur), ggml_backend_buffer_name(buf_mmap)));
                 }
 
+                // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
@@ -2417,6 +2511,10 @@ bool llama_model_loader::load_all_data(
                         llama_expert_note_source(cur, e, data + (size_t) e*expert_size, expert_size);
                     }
                 }
+
+                constexpr size_t lazy_chunk = 64 * 1024 * 1024;
+                const bool stream_lazy = (lazy.has(cur) && devread && !is_expert && !check_tensors && !lmlocks &&
+                    n_size > lazy_chunk);
                 if (is_expert && layout.by_table && !layout.identity) {
 
                     const size_t expert_size = cur->nb[2];
@@ -2425,6 +2523,18 @@ bool llama_model_loader::load_all_data(
                         memcpy(perm_buf.data() + (size_t) layout.pos_of[(size_t) e]*expert_size, data + (size_t) e*expert_size, expert_size);
                     }
                     ggml_backend_tensor_set(cur, perm_buf.data(), 0, n_size);
+                } else if (stream_lazy) {
+
+                    size_t released = 0;
+                    for (size_t pos = 0; pos < n_size; ) {
+                        const size_t file_pos = weight->offs + pos;
+                        const size_t bytes = std::min(n_size - pos, lazy_chunk - file_pos % lazy_chunk);
+                        ggml_backend_tensor_set(cur, data + pos, pos, bytes);
+                        released += release_page_cache(mapping.get(), weight->idx, file_pos, bytes);
+                        pos += bytes;
+                    }
+                    LLAMA_LOG_INFO("%s: streamed copied lazy tensor '%s': %zu bytes advised for release\n",
+                            __func__, cur_name.c_str(), released);
                 } else {
                     ggml_backend_tensor_set(cur, data, 0, n_size);
                 }
@@ -2466,6 +2576,7 @@ bool llama_model_loader::load_all_data(
                     release_page_cache(mapping_of(weight->idx), weight->idx, weight->offs, n_size);
                 }
             } else {
+                // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
 
                 const bool expert_whole = is_expert && ((cur->flags & GGML_TENSOR_FLAG_EXPERT) != 0 || layout.by_table);
                 if (upload_backend && !expert_whole) {
@@ -2475,33 +2586,41 @@ bool llama_model_loader::load_all_data(
                     size_t offset_from_alignment = offset - aligned_offset;
                     file->seek(aligned_offset, SEEK_SET);
 
+                    // Calculate aligned read boundaries
                     size_t read_start = aligned_offset;
                     size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
 
                     size_t bytes_read = 0;
-                    size_t data_read = 0;
+                    size_t data_read = 0;  // Actual tensor data copied (excluding padding)
 
                     while (bytes_read < read_end - read_start) {
                         size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
 
+                        // Align the destination pointer within the pinned buffer
                         uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
 
+                        // Wait for previous upload to complete before reusing buffer
                         ggml_backend_event_synchronize(events[buffer_idx]);
 
+                        // Read aligned chunk from file
                         file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
 
+                        // Calculate actual data portion (excluding alignment padding)
                         uintptr_t ptr_data = ptr_dest_aligned;
                         size_t data_to_copy = read_size;
 
+                        // Skip alignment padding at start of first chunk
                         if (bytes_read == 0) {
                             ptr_data += offset_from_alignment;
                             data_to_copy -= offset_from_alignment;
                         }
 
+                        // Trim alignment padding at end of last chunk
                         if (aligned_offset + bytes_read + read_size > offset + n_size) {
                             data_to_copy -= (read_end - (offset + n_size));
                         }
 
+                        // Async upload actual data to GPU
                         ggml_backend_tensor_set_async(upload_backend, cur,
                                                       reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
                         ggml_backend_event_record(events[buffer_idx], upload_backend);
@@ -2513,7 +2632,7 @@ bool llama_model_loader::load_all_data(
                         buffer_idx %= n_buffers;
                     }
                 } else {
-
+                    // scoped to one tensor so only one staging buffer is alive at a time
                     std::vector<no_init<uint8_t>> read_buf(n_size);
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(read_buf.data(), n_size);
@@ -2535,6 +2654,7 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
+    // free temporary resources used for async uploads
     for (auto * event : events) {
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
@@ -2544,6 +2664,7 @@ bool llama_model_loader::load_all_data(
     }
     ggml_backend_free(upload_backend);
 
+    // check validation results
     bool validation_failed = false;
     for (auto & future : validation_result) {
         auto result = future.get();
@@ -2556,6 +2677,7 @@ bool llama_model_loader::load_all_data(
         throw std::runtime_error("found tensors with invalid data");
     }
 
+    // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
         if (n_bf16_converted > 0) {
             LLAMA_LOG_INFO("%s: converted %zu BF16 weight values to F16 (%zu clamped to +-65504)\n",
@@ -2577,6 +2699,7 @@ bool llama_model_loader::load_all_data(
                     (double) n_bytes_dropped/1024.0/1024.0/1024.0, n_ranges_dropped);
         }
 
+        // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
@@ -2588,7 +2711,8 @@ bool llama_model_loader::load_all_data(
             }
         }
         if (progress_callback) {
-
+            // Even though the model is done loading, we still honor
+            // cancellation since we need to free allocations.
             return progress_callback(1.0f, progress_callback_user_data);
         }
     }

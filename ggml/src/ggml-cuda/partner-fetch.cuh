@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <cuda/atomic>
 
-struct ggml_partner_fetch_site {
+struct ggml_peer_fetch_site {
     const int32_t * plan;
     const int * count;
     const int64_t * host_offset;
@@ -13,7 +13,7 @@ struct ggml_partner_fetch_site {
     unsigned cap;
 };
 
-static __device__ void ggml_partner_copy_odd(ggml_partner_fetch_site s) {
+static __device__ void ggml_peer_copy_odd(ggml_peer_fetch_site s) {
     const int count = *s.count;
     if (count <= 1) return;
     const size_t slots = size_t(count)/2;
@@ -32,7 +32,7 @@ static __device__ void ggml_partner_copy_odd(ggml_partner_fetch_site s) {
     __threadfence_system();
 }
 
-struct partner_mail { ggml_partner_fetch_site site; unsigned long long bytes; };
+struct peer_mail { ggml_peer_fetch_site site; unsigned long long bytes; };
 using partner_flag = cuda::atomic_ref<unsigned,cuda::thread_scope_system>;
 static __device__ void partner_wait(unsigned &flag,unsigned value) {
     const auto start=clock64();
@@ -41,7 +41,7 @@ static __device__ void partner_wait(unsigned &flag,unsigned value) {
         __nanosleep(200);
     }
 }
-static __global__ void ggml_partner_window(partner_mail *mail,int n,unsigned *arrive,unsigned *ready,unsigned *done,unsigned epoch) {
+static __global__ void ggml_peer_window(peer_mail *mail,int n,unsigned *arrive,unsigned *ready,unsigned *done,unsigned epoch) {
     for(int i=0;i<n;++i) {
         __shared__ unsigned cmd;
         if(!threadIdx.x){const auto start=clock64();unsigned v;
@@ -54,7 +54,7 @@ static __global__ void ggml_partner_window(partner_mail *mail,int n,unsigned *ar
         __syncthreads();
 
         const bool work=cmd==((epoch<<1)|1u); __syncthreads(); if(!work) continue;
-        auto &m=mail[i]; ggml_partner_copy_odd(m.site);
+        auto &m=mail[i]; ggml_peer_copy_odd(m.site);
         __threadfence_system(); __syncthreads();
         if(!threadIdx.x && atomicInc(arrive+i,gridDim.x-1)==gridDim.x-1){
             m.bytes+=(unsigned long long)(*m.site.count/2)*m.site.bytes;

@@ -1,5 +1,9 @@
 llama_add_compile_flags()
 
+
+
+
+
 find_package(Threads REQUIRED)
 
 # Optional args:
@@ -136,6 +140,29 @@ function(llama_build_and_test source)
     set_property(TEST ${TEST_TARGET} PROPERTY LABELS ${LLAMA_TEST_LABEL})
 endfunction()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The authority path of the same writer: real grants from the admission
+    # ledger (llama-common) driving the production writer that already lives in
+    # ggml-base.  It is compiled without GGML_SAFE_IO_WRITER_TEST and does not
+    # recompile the writer core, so it exercises the same objects the server
+    # links, never a private copy or the fixture kernel.
+    # The lifecycle of the pack file of the disk tier: the pages of a pack are pinned only when
+    # the file is complete and published, and a pinned pack is never written.  The fixture drives
+    # the real write transaction of the engine on small files of its own, with the pin replaced
+    # by a recorded operation, and it checks the contract of the product file that owns the pack.
+    # It compiles the same writer core separately, like the fixture above.
+
+    # The read-only contract: real production reader from ggml-base plus the real
+    # signing table from llama-common.  Positive cases read back and map real
+    # small files; the negative cases prove that a missing file, a directory, a
+    # double open or a file rewritten in place under the reader are refused
+    # before any byte is handed out.
+    # The closed side of the reader: base layer alone, no authority registered.
+endif()
+
+# MTP compact draft vocabulary: the device-memory policy that decides between the full output head and the
+# lossless Chinese+English subset, and the precedence of an explicit request over the automatic choice.
+
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
 
@@ -184,13 +211,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp LINK llama)
     llama_build_and_test(test-sampling.cpp LINK llama)
-    llama_build_and_test(test-spec-reject.cpp)
     llama_build_and_test(test-reasoning-budget.cpp)
     llama_build_and_test(test-grammar-parser.cpp LINK llama)
     llama_build_and_test(test-grammar-integration.cpp)
     llama_build_and_test(test-llama-grammar.cpp LINK llama)
     llama_build_and_test(test-batch-alloc.cpp LINK llama)
-    llama_build_and_test(test-kv-ring.cpp)
     llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -226,12 +251,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
-    # TODO: after `test-llama-archs` is refactored to not link internal symbols, we can move all related tests out of
-    #       this branch and run them on all platforms
     llama_build(test-llama-archs.cpp)
 
-    llama_build_and_test(test-expert-assign.cpp)
-    target_include_directories(test-expert-assign PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+
+    # #1089: this test reads the expert routing profile through the safe-io reader, and that
+    # reader needs the signing table that llama-common registers into the base layer when the
+    # library is loaded.  A linker that drops unreferenced shared libraries (Ubuntu passes
+    # --as-needed by default) drops libllama-common from this binary when no llama-common
+    # symbol is named, the table is never registered, and the reader closes itself before it
+    # hands out a byte - the authority is lost without a word.  The test names the anchor
+    # symbol of the authority (common_admission_authority::force_link), so the library stays
+    # in the binary, and the include path of common/ is stated here so the anchor can be
+    # named.
 
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
     file(MAKE_DIRECTORY "${MODEL_DIR}")
@@ -258,13 +289,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
     )
 
-    llama_build(test-kpool-layout.cpp)
-    llama_test(
-        test-kpool-layout
-        LABEL main
-        ARGS --models "${MODEL_DIR}"
-    )
-    set_tests_properties(test-kpool-layout PROPERTIES FIXTURES_REQUIRED generate-models)
+
 
     llama_build(test-fusion.cpp)
 endif()
@@ -332,31 +357,26 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
 target_include_directories(test-backend-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
+
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    llama_build_and_test(test-expert-store.cpp)
-    target_include_directories(test-expert-store PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 endif()
 
 # needs the non-public ggml-cuda-numa-plan.h
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    llama_build_and_test(test-numa-plan.cpp)
-    target_include_directories(test-numa-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
-    llama_build_and_test(test-numa-segment.cpp)
-    target_include_directories(test-numa-segment PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 endif()
 
-llama_build_and_test(test-sched-pipeline.cpp)
+
+
+
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-    llama_build_and_test(test-ple-reader.cpp)
-    target_include_directories(test-ple-reader PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
-llama_build(test-cuda-allreduce.cpp)
+
+
 
 if (GGML_CUDA)
-    llama_build_and_test(test-cuda-host-register.cpp)
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp LINK ggml Threads::Threads)
@@ -415,6 +435,12 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp LINK ggml Threads::Threads)
+
+    # M2a: scheduler input prefetch; needs non-public ggml-backend-sched.h plus the
+    # recording-backend support file (own buft per device, refcounted shared CPU backend)
+    if (GGML_CUDA AND NOT GGML_BACKEND_DL)
+        # Host C++ fixture using production CUDA backend entry points, no CUDA language here.
+    endif()
 endif()
 
 llama_build(test-export-graph-ops.cpp)

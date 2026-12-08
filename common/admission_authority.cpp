@@ -1,4 +1,18 @@
-#include "log.h"
+// The signing side of the controlled authority for bounded safe-IO write
+// transactions.
+//
+// This file is part of the llama-common library.  It registers the real
+// signing table into the ggml base layer once, at library load, and keeps the
+// process-local ledger of granted transactions.  It adds no new budget and no
+// new policy: qualification goes through the same scope/lease path an owner
+// uses, and the balance is never caller-supplied - the writer asks for the
+// exact page-rounded footprint of the file it is about to write, and the
+// ledger either charges it or refuses.
+//
+// Fail closed, always: a refused or failed transaction keeps its commitment
+// until the writer reports the outcome (or its destructor does), and a report
+// that does not match the ledger's own record is refused without crediting
+// anything back.
 
 #include "admission_authority.h"
 
@@ -17,23 +31,23 @@ namespace {
 
 struct grant_state {
     std::mutex mutex;
-    uint64_t generation = 0;
-    uint64_t pending_bytes = 0;
-    uint64_t released_bytes = 0;
+    uint64_t generation = 0;       
+    uint64_t pending_cell = 0;    
+    uint64_t released_bytes = 0;   
     uint64_t published = 0;
     uint64_t cancelled = 0;
     uint64_t failed = 0;
     uint64_t external = 0;
     uint64_t reads = 0;
-    uint64_t settled_pins = 0;
-    uint64_t tokens[64] = {};
-    uint64_t bytes[64] = {};
-    int64_t pids[64] = {};
+    uint64_t settled_pins = 0;     
+    uint64_t tokens[64] = {};      
+    uint64_t bytes[64] = {};       
+    int64_t pids[64] = {};         
     bool live[64] = {};
     bool batch[64] = {};
     bool claimed[64] = {};
     ggml_safe_io::authority::ops::batch_use uses[64] = {};
-    bool used[64] = {};
+    bool used[64] = {};            
 
     common_admission_lease leases[64];
 };
@@ -73,7 +87,7 @@ uint64_t sign_acquire(uint64_t bytes, uint64_t * usable) noexcept {
         for (int j = 0; j < 64; ++j) {
             if (!grants().live[j]) { index = j; break; }
         }
-        if (index < 0) { return 0; }
+        if (index < 0) { return 0; }  
 
         grants().used[index] = false;
         grants().batch[index] = false;
@@ -84,7 +98,7 @@ uint64_t sign_acquire(uint64_t bytes, uint64_t * usable) noexcept {
         grants().pids[index] = pid;
 
         grants().leases[index] = std::move(lease);
-        grants().pending_bytes += bytes;
+        grants().pending_cell += bytes;
         *usable = usable_at_issue;
         return grants().tokens[index];
     } catch (...) {
@@ -122,7 +136,7 @@ bool sign_acquire_batch(const uint64_t * sizes, const batch_use * uses, unsigned
         for (int i = 0; i < 64 && found < count; ++i) {
             if (!grants().live[i]) { slots[found++] = i; }
         }
-        if (found != count || total > UINT64_MAX - grants().pending_bytes ||
+        if (found != count || total > UINT64_MAX - grants().pending_cell ||
                 count > UINT64_MAX - grants().generation) { return false; }
         common_admission_lease children[64];
         for (unsigned i = 0; i < count; ++i) {
@@ -140,10 +154,10 @@ bool sign_acquire_batch(const uint64_t * sizes, const batch_use * uses, unsigned
             grants().bytes[slot] = sizes[i];
             grants().pids[slot] = pid;
             tokens[i] = grants().tokens[slot];
-            LOG_DBG("alloc %llu %llu %d\n",
+            std::fprintf(stderr, "pack batch issued token=%llu bytes=%llu use=%d\n",
                 (unsigned long long) tokens[i], (unsigned long long) sizes[i], int(uses[i]));
         }
-        grants().pending_bytes += total;
+        grants().pending_cell += total;
         return true;
     } catch (...) {
         return false;
@@ -160,7 +174,7 @@ bool sign_claim_batch(uint64_t token, uint64_t bytes, batch_use use) noexcept {
             if (state.live[i] && state.batch[i] && !state.claimed[i] && state.tokens[i] == token &&
                     state.pids[i] == pid && state.bytes[i] == bytes && state.uses[i] == use) {
                 state.claimed[i] = true;
-                LOG_DBG("claim %llu %llu %d\n",
+                std::fprintf(stderr, "pack batch claimed token=%llu bytes=%llu use=%d\n",
                     (unsigned long long) token, (unsigned long long) bytes, int(use));
                 return true;
             }
@@ -193,12 +207,12 @@ bool sign_release(uint64_t token, uint64_t bytes, int how) noexcept {
         }
 
         if (grants().batch[index]) {
-            LOG_DBG("free %llu %llu %d\n",
+            std::fprintf(stderr, "pack batch released token=%llu bytes=%llu outcome=%d\n",
                 (unsigned long long) token, (unsigned long long) bytes, how);
         }
         grants().used[index] = true;
         grants().live[index] = false;
-        grants().pending_bytes -= bytes;
+        grants().pending_cell -= bytes;
         grants().released_bytes += bytes;
         switch (how) {
             case static_cast<int>(outcome_published): ++grants().published; break;
@@ -227,7 +241,7 @@ void sign_cancel_unclaimed(uint64_t token, uint64_t bytes) noexcept {
                 state.leases[i].cancel_pending(bytes);
                 state.live[i] = false;
                 state.used[i] = true;
-                state.pending_bytes -= bytes;
+                state.pending_cell -= bytes;
                 ++state.cancelled;
                 ++state.generation;
                 return;
@@ -246,7 +260,7 @@ bool registrar() noexcept {
 
 [[maybe_unused]] const bool registered = registrar();
 
-}
+}  
 
 bool settle_grant(uint64_t token, uint64_t bytes) noexcept {
     if (!token) { return false; }
@@ -272,10 +286,10 @@ bool settle_grant(uint64_t token, uint64_t bytes) noexcept {
         if (st.error != common_admission_error::ok) {
             std::fprintf(stderr, "pack settle rejected token=%llu gate_rc=%d bytes=%llu lease_pending=%llu\n",
                 (unsigned long long) token, int(st.error), (unsigned long long) bytes,
-                (unsigned long long) grants().leases[index].pending_bytes());
+                (unsigned long long) grants().leases[index].pending_cell());
             return false;
         }
-        ++grants().settled_pins;
+        ++grants().settled_pins;  
         ++grants().generation;
         return true;
     } catch (...) {
@@ -321,7 +335,7 @@ grant_observation observe_grants() noexcept {
         auto & state = grants();
         std::lock_guard<std::mutex> guard(state.mutex);
         const uint64_t before = state.generation;
-        out.pending_grants = state.pending_bytes;
+        out.pending_grants = state.pending_cell;
         out.released_bytes = state.released_bytes;
         out.published_grants = state.published;
         out.cancelled_grants = state.cancelled;
@@ -339,4 +353,4 @@ grant_observation observe_grants() noexcept {
     }
 }
 
-}
+}  

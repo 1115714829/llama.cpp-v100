@@ -1,4 +1,11 @@
-// Copyright (c) 2025, D.Skryabin. Portions from ai-bond/flash-attention-v100 (BSD-3-Clause) and 1Cat-vLLM (Apache-2.0); see licenses/.
+// Adapted from csrc/attention/sm70_grouped_long/ of 1Cat-vLLM (https://github.com/1CatAI/1Cat-vLLM),
+// which is BSD-3-Clause, Copyright (c) 2025, D.Skryabin (flash-attention-v100,
+// https://github.com/ai-bond/flash-attention-v100), see licenses/LICENSE-ai-bond-flash-attention-v100;
+// 1Cat-vLLM itself is Apache-2.0, see licenses/LICENSE-1Cat-vLLM:
+//   include/fused_mma.h (Volta WMMA wrapper)
+//   kernel/grouped-attention.cu (grouped verify kernel)
+// K/V cache types: F16, Q8_0 or Q4_0. Quantized tiles are staged in raw block
+// form and dequantized into the shared memory panel.
 
 #pragma once
 
@@ -134,20 +141,20 @@ VOLTA_WMMA_MMA_F32(16, 16, 16, row, row)
 
 #undef VOLTA_WMMA_MMA_F32
 
-}
-#endif
+}   
+#endif  
 
 constexpr float kXQANegInf = -1.0e30f;
 
 constexpr int kGroupedVerifyHeadDim      = 256;
 constexpr int kGroupedVerifyRows         = 48;
 constexpr int kGroupedVerifyBlockN       = 64;
-constexpr int kGroupedVerifyQStride      = 264;
+constexpr int kGroupedVerifyQStride      = 264;  
 constexpr int kGroupedVerifyKVStride     = 264;
-constexpr int kGroupedVerifyScoreStride  = 68;
-constexpr int kGroupedVerifyProbStride   = 72;
-constexpr int kGroupedVerifyKVQ8RowBytes = 272;
-constexpr int kGroupedVerifyKVQ4RowBytes = 144;
+constexpr int kGroupedVerifyScoreStride  = 68;  
+constexpr int kGroupedVerifyProbStride   = 72;  
+constexpr int kGroupedVerifyKVQ8RowBytes = 272;  
+constexpr int kGroupedVerifyKVQ4RowBytes = 144;  
 constexpr int kGroupedVerifyThreads      = 512;
 constexpr int kGroupedVerifyWarps        = kGroupedVerifyThreads / WARP_SIZE;
 constexpr int kGroupedVerifyQKWarps      = (kGroupedVerifyRows / 16) * (kGroupedVerifyBlockN / 16);
@@ -235,7 +242,7 @@ __device__ __forceinline__ __half2 grouped_verify_q8_pair_half2(const uint32_t p
 __device__ __forceinline__ void grouped_verify_q4_quad_half2(
         const uint32_t packed, const bool hi_half, const __half2 d2, __half2 out[2]) {
     const uint32_t nib = hi_half ? ((packed >> 4) & 0x0F0F0F0F) : (packed & 0x0F0F0F0F);
-    const unsigned bias_bits = 0x64086408u;
+    const unsigned bias_bits = 0x64086408u;  
     const __half2 bias = *reinterpret_cast<const __half2 *>(&bias_bits);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -421,7 +428,7 @@ struct GroupedVerifyMaskRange {
 __device__ __forceinline__ GroupedVerifyMaskRange grouped_verify_load_mask_range(
         const char * __restrict__ mask, const int64_t seq_mask_off, const int64_t nb31,
         const int token_idx, const int n_q) {
-    GroupedVerifyMaskRange range = {0, 0, 0, 0};
+    GroupedVerifyMaskRange range = {0, 0, 0, 0};  
     if (token_idx < n_q) {
         const int32_t * r = reinterpret_cast<const int32_t *>(mask + seq_mask_off + nb31 * token_idx);
         range.lo0 = r[0];
@@ -535,7 +542,7 @@ __device__ __forceinline__ void grouped_verify_softmax_tile(
     }
 }
 
-#endif
+#endif  
 
 template <int MAX_QUERY_TOKENS, int HEADS, bool NONUNIFORM, ggml_type type_K, ggml_type type_V>
 __launch_bounds__(kGroupedVerifyThreads, 1)
@@ -668,12 +675,12 @@ static __global__ void flash_attn_ext_sm70_grouped(
         const bool has_next = tile_start + kGroupedVerifyBlockN < split_end;
 
         if constexpr (type_K == GGML_TYPE_F16) {
-            __syncthreads();
+            __syncthreads();  
             flash_attn_sm70_grouped_store_kv<type_K>(shared_kv, kv_stage, k_regs);
             __syncthreads();
         } else {
             flash_attn_sm70_grouped_store_kv<type_K>(shared_kv, kv_stage, k_regs);
-            __syncthreads();
+            __syncthreads();  
             flash_attn_sm70_grouped_dequant_kv<type_K>(shared_kv, kv_stage);
             __syncthreads();
         }
@@ -702,7 +709,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
         }
 
         grouped_verify_qk(shared_q, shared_kv, shared_scores, scale);
-        __syncthreads();
+        __syncthreads();  
 
         if constexpr (type_V == GGML_TYPE_F16) {
 
@@ -719,7 +726,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
             flash_attn_sm70_grouped_dequant_kv<type_V>(shared_kv, kv_stage);
         }
 
-        __syncthreads();
+        __syncthreads();  
 
 #pragma unroll
         for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
@@ -795,7 +802,7 @@ static __global__ void flash_attn_ext_sm70_grouped(
         nb21, nb22, nb23,
         nb31, nb33, q_head_boundary);
     NO_DEVICE_CODE;
-#endif
+#endif  
 }
 
 bool ggml_cuda_flash_attn_ext_sm70_grouped_supported(const ggml_tensor * dst, int cc);

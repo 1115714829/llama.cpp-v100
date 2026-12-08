@@ -511,3 +511,30 @@ common_presets common_preset_context::cascade(const common_preset & base, const 
     }
     return out;
 }
+
+#include "fit.h"
+#include <cstdio>
+
+uint64_t common_file_extent(const std::string & file) {
+    uint64_t total_model_bytes = 0;
+    std::error_code ec;
+    const std::filesystem::path mpath(file);
+    const std::string fname = mpath.filename().string();
+    static const std::regex shard_re(R"((.+)-(\d+)-of-(\d+)\.gguf$)");
+    std::smatch sm;
+    if (std::regex_match(fname, sm, shard_re)) {
+        const int n_shards = std::stoi(sm[3].str());
+        const int width = (int) sm[2].str().size();
+        for (int s = 1; s <= n_shards; ++s) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "-%0*d-of-%0*d.gguf", width, s, width, n_shards);
+            const auto sp = mpath.parent_path() / (sm[1].str() + buf);
+            const auto sz = std::filesystem::file_size(sp, ec);
+            if (!ec) total_model_bytes += sz;
+        }
+    } else {
+        const auto sz = std::filesystem::file_size(mpath, ec);
+        if (!ec) total_model_bytes = sz;
+    }
+    return total_model_bytes;
+}
