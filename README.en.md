@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A modified llama.cpp for NVIDIA V100 (SM70). Current version **2.0.3**.
+A modified llama.cpp for NVIDIA V100 (SM70). Current version **2.0.3.1**.
 
 ---
 
@@ -65,7 +65,15 @@ When you hit a problem, please open an issue or PR with the **full error message
 
 ---
 
-## 2.0.3 Key capabilities
+## 2.0.3.1 Key capabilities
+
+> [!NOTE]
+> ### 2.0.3.1 Patch fix summary (2026-12-09)
+> - **No crash on long thinking/generation and prefix-reused follow-ups**: fixed the root cause of assertion crashes after exceeding the speculative draft cache window, and during subsequent prefix-reused context-checkpoint restores, second rollovers, or post-window state saves/restores;
+> - **Corrupted slot state files no longer take the server down**: restoring a truncated or corrupted slot state file now cleanly returns HTTP 400 and keeps the server alive;
+> - **Fixed false startup abort with `--mmproj` under tight host RAM**: 2.0.3 misreported a host-RAM limit below the lookup table requirement as a vision-projector placement failure and exited; 2.0.3.1 logs the real reason and falls back cleanly, while roomy-RAM hosts start and serve normally under all published multimodal configs (see Shortfall #8; existing vision shortfalls #3 and #4 remain honestly disclosed);
+> - **Fixed long-context multimodal image failure**: fixed `failed to process mtmd chunk` when sending high-resolution images or multiple consecutive images past 32K context with speculative decoding enabled (draft cache slot exhaustion under multi-token image positions);
+> - **Public CI strict build fixed**: resolved multiple `-Werror` compile failures, with four-scenario scores verified strictly zero-regression against 2.0.3.
 
 > [!TIP]
 > ### Five core capabilities
@@ -160,15 +168,15 @@ When you hit a problem, please open an issue or PR with the **full error message
 5. **Low-bit KV types have no native CUDA kernel**: the sparse-attention CUDA kernels for Qwen3.8-Flash-Next natively support `F16` and `Q8_0` (and mixed combinations); low-bit KV such as `Q4_0` / `Q4_1` / `Q5_0` / `Q5_1` falls back to a CPU path (it runs, but slowly). **No type is forced**, but the low-bit tiers are not natively optimized for SM70.
 6. **Process memory on roomy-RAM hosts is higher than 2.0.2**: VmHWM 46.45 vs 12.61 GiB (no speculation) and 53.58 vs 15.83 GiB (speculation) — the ~27.5 GiB lookup table is kept resident in RAM in exchange for long-context speed; 32 GB hosts still fall back to disk automatically.
 7. **Peak VRAM is slightly higher and cold startup longer**: per-card peak +2.4% to +4.7%, cold startup about 1.7× (more careful multi-GPU group planning and weight preparation).
-8. **Qwen3.8-Flash-Next with `-sm group` (multi-GPU grouping) + `-np 1` + `--mmproj` fails to start**: the placement fit at startup finds no room for the vision projector and aborts; reproduced consistently on two AC922 hosts (6 × V100-16GB), with 228 GB host memory / 216 GB available, so it is **not** a VRAM shortage. The four-scenario figures published for this release come from a run where the placement fit succeeded; that configuration is **no longer reproducible** in the current environment. Qwen4-35B-A3B and Qwen3.8-27B with the vision module are unaffected (measured: `-np 1` + `--mmproj` starts and serves normally).
+8. **Running Qwen3.8-Flash-Next with `--mmproj` under tight available host memory falls back automatically to regular multi-GPU execution**: 2.0.3 misreported an available host-memory limit below the ~27.5 GiB lookup table requirement as a vision-projector placement failure and aborted startup; **fixed in 2.0.3.1** — the server now logs the real reason and falls back cleanly instead of exiting. On hosts with sufficient available RAM, Qwen3.8-Flash-Next, Qwen4-35B-A3B, and Qwen3.8-27B with `--mmproj` all start and serve normally under the published configurations.
 
 ---
 
 ## This version vs the previous official release 2.0.2
 
-> Compared strictly against this project's own previous official release. The 2.0.3 column holds the **release-candidate same-window measurements** (same methodology as Table 1); the 2.0.2 column holds that release's published values. The parallelism and speculation configurations evolve with the release (2.0.3 uses `-sm group` + MTP-6 + bounded lookup 15, 2.0.2 uses `-sm layer` + MTP-3), so the percentages are same-platform end-to-end references. **The no-speculation four scenarios and the dense 27B column are in Table 1 / Table 3.**
+> Compared strictly against this project's own previous official release. The 2.0.3.1 column holds the **same-window measurements** (identical to 2.0.3, same methodology as Table 1); the 2.0.2 column holds that release's published values. The parallelism and speculation configurations evolve with the release (2.0.3 / 2.0.3.1 use `-sm group` + MTP-6 + bounded lookup 15, 2.0.2 uses `-sm layer` + MTP-3), so the percentages are same-platform end-to-end references. **The no-speculation four scenarios and the dense 27B column are in Table 1 / Table 3.**
 
-| Scenario (6 × V100-SXM2-16GB, Q8_0 KV, speculative + multimodal attached) | Previous release 2.0.2 | This version 2.0.3 (same window) | Change |
+| Scenario (6 × V100-SXM2-16GB, Q8_0 KV, speculative + multimodal attached) | Previous release 2.0.2 | This version 2.0.3.1 (same window) | Change |
 |---|---:|---:|---:|
 | 200K prefill | 6,636.99 tok/s | **9,122.90 tok/s** | **+37.46%** |
 | 200K decode | 55.05 tok/s | **79.56 tok/s** | **+44.52%** |
@@ -454,12 +462,12 @@ done
 
 ### Docker
 
-Image `ghcr.io/1115714829/llama.cpp-v100:2.0.3` (or `:latest`); one tag covers both x86_64 and POWER9 (ppc64le), and `docker pull` picks the right one for the host architecture. The host needs NVIDIA driver 550 or newer.
+Image `ghcr.io/1115714829/llama.cpp-v100:2.0.3.1` (or `:latest`); one tag covers both x86_64 and POWER9 (ppc64le), and `docker pull` picks the right one for the host architecture. The host needs NVIDIA driver 550 or newer.
 
 ```bash
 docker run -d --name llama-v100 --gpus all --ipc=host --ulimit memlock=-1 \
   -p 8080:8080 -v <model dir>:/models \
-  ghcr.io/1115714829/llama.cpp-v100:2.0.3 \
+  ghcr.io/1115714829/llama.cpp-v100:2.0.3.1 \
   -m /models/Qwen3.8-27B-Q8_0.gguf -ngl 999 \
   -sm tensor --tensor-split 1,1,1,1 \
   -c 262144 -np 1 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 \

@@ -4045,10 +4045,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         if (mtp_window) {
 
                             mem->get_mem_attn()->set_view_full(true);
+                            mem->get_mem_attn()->set_evict_oldest_on_full(true);
 
                             if (llama_kv_cache * mem_idx = mem->get_mem_idx()) {
 
                                 mem_idx->set_view_full(true);
+                                mem_idx->set_evict_oldest_on_full(true);
                             }
                         }
 

@@ -4501,19 +4501,6 @@ static std::vector<std::vector<int>> ggml_cuda_numa_probe_candidates(const ggml_
     return cands;
 }
 
-static int ggml_cuda_sysfs_read_int(const char * path) {
-    FILE * f = fopen(path, "r");
-    if (f == nullptr) {
-        return -1;
-    }
-    int value = -1;
-    if (fscanf(f, "%d", &value) != 1) {
-        value = -1;
-    }
-    fclose(f);
-    return value;
-}
-
 static int ggml_cuda_numa_topology_node(int device) {
     const int node = node_index(device);
     if (node < 0) {
@@ -12421,7 +12408,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (n->op == GGML_OP_MUL_MAT_ID && n->ne[2] >= 1024 && n->src[0] &&
                             ggml_cuda_expert_mmid_stages(n,ggml_cuda_info().devices[cuda_ctx->device].cc)) {
                         kicked_weight = n->src[0];
-                        ggml_cuda_expert_prefill_kick(kicked_weight,n->ne[2],cuda_ctx->stream(),expert_graph_generation);
+                        ggml_cuda_expert_prefill_kick(kicked_weight,n->ne[2],cuda_ctx->stream());
                         break;
                     }
                 }

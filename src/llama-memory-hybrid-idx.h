@@ -140,6 +140,9 @@ private:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
+    const llama_swa_type attn_swa_type = LLAMA_SWA_TYPE_NONE;
+    const uint32_t       attn_n_swa   = 0;
+
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
     std::unique_ptr<key_cache_store> kstore;

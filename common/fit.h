@@ -107,5 +107,6 @@ bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
         const std::vector<common_fit_rank_snapshot> & fixed_entry, const std::vector<common_fit_rank_snapshot> & open_block,
         const std::vector<size_t> & live_free, const std::vector<size_t> & live_total,
         int32_t cur_cut, int32_t block_count, int first, int second, uint32_t h_sink_rows,
-        int32_t forced_cut, const std::string & file, std::vector<size_t> & trial_caps, int (&trial_hot)[2]);
+        int32_t forced_cut, const std::string & file, std::vector<size_t> & trial_caps, int (&trial_hot)[2],
+        std::string & plan_fail_reason);
 uint64_t common_file_extent(const std::string & file);

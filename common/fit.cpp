@@ -137,7 +137,14 @@ bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
         const std::vector<common_fit_rank_snapshot> & fixed_entry, const std::vector<common_fit_rank_snapshot> & open_block,
         const std::vector<size_t> & live_free, const std::vector<size_t> & live_total,
         int32_t cur_cut, int32_t block_count, int first, int second, uint32_t h_sink_rows,
-        int32_t forced_cut, const std::string & file, std::vector<size_t> & trial_caps, int (&trial_hot)[2]) {
+        int32_t forced_cut, const std::string & file, std::vector<size_t> & trial_caps, int (&trial_hot)[2],
+        std::string & plan_fail_reason) {
+    auto plan_fail = [&](const std::string & why) {
+        if (plan_fail_reason.empty()) {
+            plan_fail_reason = why;
+        }
+        return false;
+    };
     auto find_row = [&](const std::vector<common_fit_rank_snapshot> & v, ggml_backend_dev_t dev) -> const common_fit_rank_snapshot * {
         for (const auto & row : v) {
             if (row.device == dev) {
@@ -184,7 +191,7 @@ bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
                 for (int64_t term : { q.target_compute, h.target_compute, h.draft_weights, h.draft_context,
                         h.draft_compute, h.sinks, common_item, std::max(q.communication, h.communication) }) {
                     if (term < 0 || uint64_t(term) >= cap) {
-                        return false;
+                        return plan_fail("the compute and communication buffers do not fit into a rank");
                     }
                     cap -= uint64_t(term);
                 }
@@ -196,13 +203,13 @@ bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
                     ((h_sink_rows > 0 && i + 1 == physical.size()) ? output_extra_margin : 0ull);
                 const uint64_t extra_out = page_table_bytes + spare_record + base_frame;
                 if (extra_out >= cap) {
-                    return false;
+                    return plan_fail("the scratch area and the runtime headroom do not fit into a rank");
                 }
                 cap -= extra_out;
                 const uint64_t core_mark = uint64_t(q.target_weights + q.target_context) + arena_align_slack;
                 const uint64_t normal_page = uint64_t(h.target_weights + h.target_context) + arena_align_slack;
                 if (cap <= core_mark || cap <= normal_page) {
-                    return false;
+                    return plan_fail("the weights and the context of one phase do not fit into the arena");
                 }
                 const uint64_t q_exp_pad = uint64_t(q.all_expert_bytes) + uint64_t(q.all_expert_bytes) / 256;
                 const uint64_t h_exp_pad = uint64_t(h.all_expert_bytes) + uint64_t(h.all_expert_bytes) / 256;
@@ -216,11 +223,11 @@ bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
         }
 
         if (trial_hot[0] <= 0 || trial_hot[1] <= 0) {
-            return false;
+            return plan_fail("the expert hot set does not fit into the arena of either device set");
         }
 
         if (forced_cut > 0 && int64_t(std::min(trial_hot[0], trial_hot[1])) * 5 < fixed_entry[0].expert_count * 3) {
-            return false;
+            return plan_fail("the requested layer cut leaves one device set with too few hot experts");
         }
 
         for (size_t i = 0; i < physical.size(); ++i) {
@@ -245,7 +252,7 @@ bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
         constexpr uint64_t min_free_keep = 2048ull << 20;
         for (size_t i = 0; i < physical.size(); ++i) {
             if (live_free[i] <= min_free_keep + (256ull << 20)) {
-                return false;
+                return plan_fail("a device does not have enough free VRAM left for the resident layout");
             }
             trial_caps[i] = size_t(std::min<uint64_t>(est_rank_arena, live_free[i] - min_free_keep));
         }
@@ -1750,8 +1757,6 @@ void common_fit_log_memory_stage_devs(struct ggml_backend_device ** devs, int nd
     }
 
     size_t first_range = common_fit_uses_full_budget() ? (size_t) compute_prefill_total : 0;
-    size_t reserve_margin = first_range > 0 ? spare_bytes(first_range) : 0;
-    size_t reserve_total  = first_range + reserve_margin;
 
     std::vector<int64_t> dev_draft(nd, 0);
     std::vector<int64_t> draft_ctx_dev(nd, 0);
@@ -1810,8 +1815,6 @@ void common_fit_log_memory_stage_devs(struct ggml_backend_device ** devs, int nd
                 }
 
                 first_range  = common_fit_uses_full_budget() ? (size_t) compute_prefill_total : 0;
-                reserve_margin = first_range > 0 ? spare_bytes(first_range) : 0;
-                reserve_total  = first_range + reserve_margin;
 
                 LOG_TRC("%s: DFlash layer-input extraction: target compute %.2f -> %.2f MiB (%.2f MiB more)\n",
                         __func__, (double) compute_before/MiB, (double) compute_total/MiB,

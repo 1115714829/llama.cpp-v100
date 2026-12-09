@@ -4,6 +4,17 @@
 
 All measured tables and test conditions of every version are in [Benchmark history](docs/v100/benchmarks.en.md).
 
+## 2.0.3.1 (2026-12-09)
+
+- **Fixed server crashes on long generation and prefix-reused follow-ups**: once a long context or long generation exceeded the speculative draft cache window — and when a follow-up request sharing a prefix restored a context checkpoint (as well as subsequent window rollovers or post-window state saves) — the server hit an assertion and exited; this release fixes the root causes.
+- **Fixed a crash when restoring a slot state**: restoring a truncated or corrupted slot state file used to hit an assertion and take the server down; this release rejects such a file with an error and keeps the server alive.
+- **Fixed a false startup abort when `--mmproj` is attached**: on hosts where available RAM fell below the ~27.5 GiB lookup table requirement, 2.0.3 misreported Qwen3.8-Flash-Next + `--mmproj` startup as a vision-projector placement failure and aborted; this release logs the exact cause and falls back cleanly, aborting only when the projector itself exceeds a device's free VRAM (README Shortfall #8 updated accordingly).
+- **Fixed multimodal failure past 32K context with speculation enabled**: sending high-resolution or consecutive images past 32K context could exhaust the speculative draft sliding-window cache and fail with `failed to process mtmd chunk`; this release reclaims the oldest draft-window slots under pressure while the target model keeps the full context and images intact.
+- **Fixed the public repository's automated build failure**: resolved several strict-warning (`-Werror`) build issues so the public CI build passes cleanly.
+- **Otherwise identical to 2.0.3**: apart from the fixes above, this release is the same as 2.0.3; the four-scenario figures carry over the 2.0.3 measurements, and these fixes do not change the inference path or the numerical behaviour. Docker image `ghcr.io/1115714829/llama.cpp-v100:2.0.3.1` (multi-arch: x86_64 and IBM Power AC922).
+
+---
+
 ## 2.0.3 (2026-12-07)
 
 - **Qwen4-35B-A3B support added**: Qwen4 (35B-A3B) joins this release; its weight file carries an embedded MTP tail, so **no external draft is needed**. On 6 × 16 GB with multi-GPU groups and a 200K context, speculative 200K prefill reaches **10,559.50 tok/s** and decode **101.62 tok/s** (measured on AC922), and all three real-image recognition questions pass.

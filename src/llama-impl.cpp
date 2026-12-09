@@ -5,6 +5,8 @@
 #include "gguf.h"
 #include "llama.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -22,7 +24,6 @@ static llama_logger_state g_logger_state;
 #include "llama-context.h"
 #include "llama-model.h"
 #include "llama-memory-hybrid-idx.h"
-#include "../ggml/src/ggml-backend-impl.h"
 #include <set>
 
 bool llama_current_index::impl::inner_row(entry_index & p, bool local_view) {
@@ -177,6 +178,12 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 
 void llama_clear_tensor_data(ggml_tensor * t, size_t offset, size_t size) {
     static const std::vector<uint8_t> zeros(1024*1024, 0);
+
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf != nullptr && buf->iface.memset_tensor != nullptr) {
+        ggml_backend_tensor_memset(t, 0, offset, size);
+        return;
+    }
 
     // not all backend buffers implement ggml_backend_tensor_memset(), so write zeros instead
     // TODO: make this a generic fallback in `ggml_backend_tensor_memset` when `set_tensor` is available

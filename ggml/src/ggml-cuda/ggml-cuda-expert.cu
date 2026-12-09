@@ -3677,7 +3677,7 @@ void ggml_cuda_expert_tail_fence(const ggml_tensor * w, cudaStream_t stream, uin
     ss.tail_generation = generation;
     ss.tail_worker = std::this_thread::get_id();
 }
-void ggml_cuda_expert_prefill_kick(const ggml_tensor * weight, int64_t tokens, cudaStream_t stream, uint64_t generation) {
+void ggml_cuda_expert_prefill_kick(const ggml_tensor * weight, int64_t tokens, cudaStream_t stream) {
     ggml_cuda_expert_table table;
     if (!ggml_cuda_expert_table_get(weight, &table) || !table.has_stage) return;
     auto * ctx = ggml_cuda_expert_buffer_ctx(weight);
@@ -6413,7 +6413,7 @@ bool ggml_cuda_expert_table_get(const ggml_tensor * src0, ggml_cuda_expert_table
 }
 
 void ggml_cuda_expert_tail_fence(const ggml_tensor *, cudaStream_t, uint64_t) {}
-void ggml_cuda_expert_prefill_kick(const ggml_tensor *, int64_t, cudaStream_t, uint64_t) {}
+void ggml_cuda_expert_prefill_kick(const ggml_tensor *, int64_t, cudaStream_t) {}
 
 const char * const * ggml_cuda_expert_stage_prepare(const ggml_tensor * src0, cudaStream_t stream) {
     GGML_UNUSED(src0);

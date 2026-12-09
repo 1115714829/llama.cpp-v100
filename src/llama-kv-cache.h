@@ -204,6 +204,8 @@ public:
     void set_view_full(bool enable) { view_full = enable; }
     bool get_view_full() const { return view_full; }
 
+    void set_evict_oldest_on_full(bool enable) { evict_oldest_on_full = enable; }
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -315,6 +317,7 @@ private:
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
     bool view_full = false;
+    bool evict_oldest_on_full = false;
 
     bool kq_range_enabled = false;
 

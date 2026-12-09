@@ -29,6 +29,12 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
+
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
@@ -121,7 +127,23 @@ const char * llama_version(void) {
     return LLAMA_VERSION;
 }
 
+#if !defined(_WIN32)
+
+static void llama_crash_backtrace(int sig) {
+    void * frames[64];
+    const int n = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
+
 void llama_backend_init(void) {
+#if !defined(_WIN32)
+    signal(SIGABRT, llama_crash_backtrace);
+    signal(SIGSEGV, llama_crash_backtrace);
+#endif
+
     ggml_time_init();
 
     // needed to initialize f16 tables

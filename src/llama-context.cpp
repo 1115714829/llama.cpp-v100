@@ -5440,6 +5440,11 @@ public:
     llama_io_read_file(llama_file * f) : file(f) {}
 
     void read(void * dst, size_t size) override {
+
+        const size_t pos = file->tell();
+        if (pos > file->size() || size > file->size() - pos) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
         file->read_raw(dst, size);
         size_read += size;
     }

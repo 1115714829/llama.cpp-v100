@@ -140,12 +140,13 @@ static __global__ void moe_grouped_kernel(
                         }
                     }
                     continue;
-                }
+                } else {
 #pragma unroll
-                for (int e = 0; e < CT; ++e) {
-                    if (e < cg_n) {
-                        const block_q8_1 * y = sh_q + e * nblocks_row_q8;
-                        acc[e] += moe_grouped_traits<type>::dot(wb, &y[kbx * (qk / QK8_1)], 0, kqs0);
+                    for (int e = 0; e < CT; ++e) {
+                        if (e < cg_n) {
+                            const block_q8_1 * y = sh_q + e * nblocks_row_q8;
+                            acc[e] += moe_grouped_traits<type>::dot(wb, &y[kbx * (qk / QK8_1)], 0, kqs0);
+                        }
                     }
                 }
             }

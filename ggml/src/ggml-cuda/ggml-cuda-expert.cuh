@@ -46,7 +46,7 @@ bool ggml_cuda_expert_table_get(const ggml_tensor * src0, ggml_cuda_expert_table
 ggml_cuda_expert_lut ggml_cuda_mul_mat_id_lut(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 
 void ggml_cuda_expert_tail_fence(const ggml_tensor *, cudaStream_t, uint64_t);
-void ggml_cuda_expert_prefill_kick(const ggml_tensor * weight, int64_t tokens, cudaStream_t stream, uint64_t generation);
+void ggml_cuda_expert_prefill_kick(const ggml_tensor * weight, int64_t tokens, cudaStream_t stream);
 const char * const * ggml_cuda_expert_stage_prepare(const ggml_tensor * src0, int64_t n_tokens,
         const ggml_tensor * ids, const ggml_cuda_expert_lut & lut, cudaStream_t stream);
 

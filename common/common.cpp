@@ -1532,7 +1532,22 @@ static std::unique_ptr<llama_current_index> ready_group(common_params & params, 
     int32_t local_part = 0;
     bool plan_ok = false;
 
+    //
+
+    std::string plan_fail_reason;
+
+    bool projector_unplaceable = false;
+
+    auto plan_fail = [&](const std::string & why) {
+        if (plan_fail_reason.empty()) {
+            plan_fail_reason = why;
+        }
+        return false;
+    };
+
     auto saved_record = [&](int32_t forced_cut) -> bool {
+        plan_fail_reason.clear();
+        projector_unplaceable = false;
         first_field = common_model_params_to_llama(params);
         first_field.devices         = dev_list.data();
         first_field.group_width[0] = first;
@@ -1571,14 +1586,14 @@ static std::unique_ptr<llama_current_index> ready_group(common_params & params, 
                 has_draft || spec_mtp ? &extra : nullptr, fit_log_lvl) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             common_fit_rank_snapshot_sink(nullptr);
             common_fit_set_local_scope(false);
-            return false;
+            return plan_fail("the fit of the grouped device layout failed");
         }
 
         const int32_t cur_cut = first_field.local_part > 0 ? first_field.local_part : (block_count * first) / (first + second);
         if (cur_cut <= 0 || cur_cut >= block_count) {
             common_fit_rank_snapshot_sink(nullptr);
             common_fit_set_local_scope(false);
-            return false;
+            return plan_fail("the grouped device layout produced no usable layer split");
         }
         first_field.local_part = cur_cut;
         for (int i = 0; i < first; ++i) {
@@ -1596,24 +1611,31 @@ static std::unique_ptr<llama_current_index> ready_group(common_params & params, 
                 params.fit_params_min_ctx, params.cache_ram_mib, nullptr, fit_log_lvl) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             common_fit_rank_snapshot_sink(nullptr);
             common_fit_set_local_scope(false);
-            return false;
+            return plan_fail("the fit of the layer-split layout failed");
         }
         common_fit_rank_snapshot_sink(nullptr);
         common_fit_set_local_scope(false);
 
+        //
+
+        //
+
         if (first_field.ple_host_read || mixed_view.ple_host_read) {
-            return false;
+            return plan_fail("the n-gram table does not fit into the host memory budget of the machine");
         }
 
         for (size_t i = 0; i < physical.size(); ++i) {
             size_t free_b = 0, total_b = 0;
             ggml_backend_dev_memory(physical[i], &free_b, &total_b);
-            if (!free_b || !total_b) return false;
+            if (!free_b || !total_b) {
+                return plan_fail("the free memory of a device could not be read");
+            }
             const auto record_it = params.inner_entry.find(physical[i]);
             const size_t short_point = record_it == params.inner_entry.end() ? 0 : record_it->second;
             if (short_point >= free_b) {
                 COM_ERR("%s: not enough memory on %s\n", __func__, ggml_backend_dev_name(physical[i]));
-                return false;
+                projector_unplaceable = true;
+                return plan_fail("the projector reservation does not fit into the free memory of a device");
             }
             live_free[i]  = free_b - short_point;
             live_total[i] = total_b;
@@ -1623,7 +1645,7 @@ static std::unique_ptr<llama_current_index> ready_group(common_params & params, 
         int trial_hot[2] = { -1, -1 };
 
         if (!common_interval_check(physical, fixed_entry, open_block, live_free, live_total, cur_cut, block_count,
-                first, second, h_sink_rows, forced_cut, params.model.path, trial_caps, trial_hot)) return false;
+                first, second, h_sink_rows, forced_cut, params.model.path, trial_caps, trial_hot, plan_fail_reason)) return false;
         caps.swap(trial_caps);
         hot[0] = trial_hot[0];
         hot[1] = trial_hot[1];
@@ -1646,11 +1668,20 @@ static std::unique_ptr<llama_current_index> ready_group(common_params & params, 
     if (!plan_ok) {
         plan_ok = saved_record(user_cut > 0 ? user_cut : 0);
     }
+
+    //
+
+    //
+
     if (!plan_ok) {
         restore_params();
-        if (!params.mmproj.path.empty()) {
-            throw std::runtime_error("the vision projector could not be placed with these settings; reduce the context size or change the device configuration and retry.");
+        const std::string reason = plan_fail_reason.empty() ? "no placement fits the devices" : plan_fail_reason;
+        if (projector_unplaceable) {
+            throw std::runtime_error("the runtime layout could not be planned: " + reason);
         }
+        if (!params.mmproj.path.empty()) {
+            LOG_ERR("%s: the requested layout was not built: %s; the server continues with the fallback layout\n", __func__, reason.c_str());
+        } 
         return nullptr;
     }
 
@@ -1659,7 +1690,7 @@ static std::unique_ptr<llama_current_index> ready_group(common_params & params, 
             physical, rank_rows, caps, size_t(4) << 30, h_sink_rows)) {
         restore_params();
         if (!params.mmproj.path.empty()) {
-            throw std::runtime_error("could not initialise the model with the vision projector and these settings; reduce the context size or change the device configuration and retry.");
+            LOG_ERR("the requested layout was not initialized: the session declined the placement;\n");
         }
         return nullptr;
     }
@@ -2390,7 +2421,6 @@ void common_threadpools::attach(llama_context * ctx) const {
 
 //
 // Vocab utils
-//
 
 std::vector<llama_token> common_tokenize(
   const struct llama_context * ctx,
@@ -2468,9 +2498,7 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     return text;
 }
 
-//
 // Embedding utils
-//
 
 void common_embd_normalize(const float * inp, float * out, int n, int embd_norm) {
     double sum = 0.0;
@@ -2530,9 +2558,7 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
     return sum / (sqrt(sum1) * sqrt(sum2));
 }
 
-//
 // Control vector utils
-//
 
 static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info) {
     common_control_vector_data result = { -1, {} };

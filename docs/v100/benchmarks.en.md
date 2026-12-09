@@ -4,7 +4,17 @@
 
 This page collects the measured data of every release at the time it was released, newest first. The numbers are recorded as they appeared in the detail pages, READMEs and changelog of the time, nothing changed or added; the text keeps only test conditions, methodology and results. The note under each table gives the test date, build/version, machine and methodology (thinking on or off, temperature and sampling parameters); when a release's table is identical to that of the following release (not re-measured at the time, only carried over), it is not repeated, and a single sentence says it is the same as in that release's section and was not re-measured. The "Performance at a glance" section of the home page uses the current release's numbers. Speeds measured under different methodologies (temperature 0, thinking off vs. thinking on + the model card's sampling parameters) cannot be compared directly.
 
-Releases: [2.0.3](#203) · [2.0.2](#202) · [2.0.1.3](#2013) · [2.0.1.2](#2012) · [2.0.1.1](#2011) · [2.0.1](#201) · [2.0.0](#200) · [1.1.1](#111) · [1.1.0](#110) · [1.0.9](#109) · [1.0.8](#108) · [1.0.7](#107) · [1.0.6](#106) · [1.0.5](#105) · [1.0.4](#104) · [1.0.3](#103) · [1.0.2](#102) · [1.0.1](#101) · [1.0.0](#100) · [Appendix: launch parameters of the 1.1.1 era](#appendix-launch-parameters-of-the-111-era)
+Releases: [2.0.3.1](#2031) · [2.0.3](#203) · [2.0.2](#202) · [2.0.1.3](#2013) · [2.0.1.2](#2012) · [2.0.1.1](#2011) · [2.0.1](#201) · [2.0.0](#200) · [1.1.1](#111) · [1.1.0](#110) · [1.0.9](#109) · [1.0.8](#108) · [1.0.7](#107) · [1.0.6](#106) · [1.0.5](#105) · [1.0.4](#104) · [1.0.3](#103) · [1.0.2](#102) · [1.0.1](#101) · [1.0.0](#100) · [Appendix: launch parameters of the 1.1.1 era](#appendix-launch-parameters-of-the-111-era)
+
+---
+
+## 2.0.3.1
+
+Stability and build-fix patch on top of 2.0.3; inference paths and numerical behaviour are unchanged, and the full tables carry over from the 2.0.3 section below.
+
+- **AC922 6 × V100-16GB same-caliber re-verification (2026-12-08, speculative + multimodal attached, tok/s, prefill / decode)**:
+  - **Qwen4-35B-A3B**: short-prompt rewrite `1251.23 / 327.32`, code generation `248.62 / 157.24`, prose writing `497.85 / 135.55`, 200K long context `10567.38 / 100.37` (all within the 2.0.3 noise band, zero regression);
+  - **Qwen3.8-Flash-Next**: short-prompt rewrite `828.05 / 245.50`, code generation `191.73 / 147.82`, prose writing `357.25 / 89.96`, 200K long context `9149.62 / 79.21` (all within the 2.0.3 noise band, zero regression).
 
 ---
 

@@ -62,6 +62,8 @@ struct llama_memory_hybrid_idx::key_cache_store {
     std::vector<uint32_t> stamp;
     uint32_t              stamp_cur = 0;
 
+    std::vector<uint8_t> slot_dirty;
+
     key_cache_store(const llama_model & model, ggml_type type, bool offload, const llama_memory_i::layer_filter_cb & filter,
             int64_t n_embd, uint32_t kpool, uint32_t n_slot, uint32_t n_trash, uint32_t n_ring, uint32_t n_rs_seq,
             int64_t n_cells) :
@@ -132,6 +134,7 @@ struct llama_memory_hybrid_idx::key_cache_store {
     void reset() {
         slot_refs.assign(n_slot, 0);
         slot_owns.assign(n_slot, 0);
+        slot_dirty.assign(n_slot, 0);
         slot_members.assign((size_t) n_slot*kpool, -1);
         rep_slot.assign((size_t) n_cells, -1);
         slot_free = decltype(slot_free)();
@@ -177,6 +180,7 @@ struct llama_memory_hybrid_idx::key_cache_store {
         std::copy(m, m + kpool, slot_members.begin() + (size_t) r*kpool);
         slot_refs[r] = 1;
         slot_owns[r] = 1;
+        slot_dirty[r] = 0;
 
         if (rep_slot[m[kpool - 1]] < 0) {
             rep_slot[m[kpool - 1]] = r;
@@ -204,6 +208,7 @@ struct llama_memory_hybrid_idx::key_cache_store {
         }
         GGML_ASSERT(slot_owns[r] == 0 && rep_slot[rep_r] != r);
         std::fill(slot_members.begin() + (size_t) r*kpool, slot_members.begin() + (size_t) (r + 1)*kpool, -1);
+        slot_dirty[r] = 0;
         slot_free.push((uint32_t) r);
     }
 
@@ -352,6 +357,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         n_seq_max, n_rs_seq, offload, unified,
         filter_attn, filter_recr),
     hparams_idx(model.hparams),
+    attn_swa_type(swa_type), attn_n_swa(n_swa),
     mem_idx(filter_idx == nullptr || model.hparams.indexer_key_cache_compact ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
@@ -390,7 +396,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const uint32_t n_trash = n_ub/kpool + n_seq_max;
 
     const uint32_t raw_rollback = std::max(n_rs_seq, n_raw_rollback);
-    const uint32_t n_ring  = n_ub + n_seq_max*(raw_rollback + 2*kpool);
+    const uint32_t n_ring_inc   = n_ub + n_seq_max*(raw_rollback + 2*kpool);
+
+    const uint32_t n_ring = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0)
+            ? (uint32_t) std::max<int64_t>(n_ring_inc, n_cells) : n_ring_inc;
 
     kstore = std::make_unique<key_cache_store>(model, type_k, offload, filter_idx, (int64_t) model.hparams.indexer_head_size,
             kpool, n_slot, n_trash, n_ring, raw_rollback, n_cells);
@@ -752,7 +761,9 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 
     if (kstore) {
 
-        kstore_state_write(io, seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0);
+        const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                             attn_swa_type == LLAMA_SWA_TYPE_NONE;
+        kstore_state_write(io, seq_id, partial);
 
         return;
     }
@@ -772,7 +783,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     // two find_slot calls agree only while both caches see the same occupancy, which a restore cannot promise
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
-    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                         attn_swa_type == LLAMA_SWA_TYPE_NONE;
 
     try {
         if (kstore && !partial) {
@@ -1260,6 +1272,10 @@ bool llama_memory_hybrid_idx::kstore_sync(const stale_pos_t & stale, std::vector
 
     bool ok = true;
 
+    for (const auto & [r, rep] : dropped) {
+        ks.slot_unref(r, rep);
+    }
+
     std::vector<int64_t> m(kpool);
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ && ok; ++s) {
         auto & sq = lay.seqs[s];
@@ -1287,10 +1303,6 @@ bool llama_memory_hybrid_idx::kstore_sync(const stale_pos_t & stale, std::vector
             }
             sq.slots[pi] = r;
         }
-    }
-
-    for (const auto & [r, rep] : dropped) {
-        ks.slot_unref(r, rep);
     }
 
     return ok;
@@ -1405,7 +1417,9 @@ bool llama_memory_hybrid_idx::kstore_apply(const llama_kv_cache::slot_info & sin
         }
     }
 
-    ks.ring_release_unstamped();
+    if (ks.n_ring < ks.n_cells) {
+        ks.ring_release_unstamped();
+    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
@@ -1527,11 +1541,14 @@ void llama_memory_hybrid_idx::kstore_state_write(llama_io_write_i & io, llama_se
     const int64_t  kv_size = get_idx_cells()->get_size();
     const size_t   row     = ks.row_size();
 
+    const bool is_swa      = attn_swa_type != LLAMA_SWA_TYPE_NONE && attn_n_swa > 0;
+    const bool keep_all_raw = ks.n_ring >= ks.n_cells;
+
     const uint32_t magic   = LLAMA_KSTORE_STATE_MAGIC;
     const uint32_t n_layer = (uint32_t) ks.layers.size();
     const int32_t  type    = (int32_t) ks.type;
     const uint32_t n_embd  = (uint32_t) ks.n_embd;
-    const uint32_t mode    = partial ? 1 : 0;
+    const uint32_t mode    = partial ? 1u : (keep_all_raw ? 2u : 0u);
 
     io.write(&magic,   sizeof(magic));
     io.write(&n_layer, sizeof(n_layer));
@@ -1560,15 +1577,41 @@ void llama_memory_hybrid_idx::kstore_state_write(llama_io_write_i & io, llama_se
 
         io.write(&s, sizeof(s));
 
-        const uint32_t n_pool = partial ? 0 : (uint32_t) sq.pools.size();
-        io.write(&n_pool, sizeof(n_pool));
+        uint32_t first_kept = 0;
+        if (is_swa && seq_id != -1 && !sq.cells.empty()) {
+            const llama_pos pos_max = sq.cells.back().first;
+            while (first_kept < sq.cells.size() &&
+                    llama_hparams::is_masked_swa(attn_n_swa, attn_swa_type, sq.cells[first_kept].first, pos_max)) {
+                ++first_kept;
+            }
+        }
+
+        const uint32_t n_kept  = (uint32_t) (sq.cells.size() - first_kept);
+        const uint32_t t0      = (partial || !keep_all_raw) ? (n_kept/kpool*kpool) : 0;
+        const uint32_t n_raw   = n_kept - t0;
+
+        const bool     aligned = (first_kept % kpool) == 0;
+        const uint32_t n_pool  = (partial || !aligned) ? 0 : std::min<uint32_t>(
+                (uint32_t) sq.pools.size() - std::min<uint32_t>(first_kept / kpool, (uint32_t) sq.pools.size()),
+                n_kept / kpool);
+
+        bool dirty = false;
+        for (uint32_t pi = 0; pi < n_pool && !dirty; ++pi) {
+            const int32_t r = sq.slots[first_kept / kpool + pi];
+            if (r >= 0 && ks.slot_dirty[(size_t) r]) {
+                dirty = true;
+            }
+        }
+        const uint32_t n_pool_out = dirty ? 0u : n_pool;
+
+        io.write(&n_pool_out, sizeof(n_pool_out));
 
         for (const auto & layer : ks.layers) {
-            for (uint32_t pi = 0; pi < n_pool; ) {
-                const int32_t r0 = sq.slots[pi];
+            for (uint32_t pi = 0; pi < n_pool_out; ) {
+                const int32_t r0 = sq.slots[first_kept / kpool + pi];
                 GGML_ASSERT(r0 >= 0);
                 uint32_t n = 1;
-                while (pi + n < n_pool && sq.slots[pi + n] == r0 + (int32_t) n) {
+                while (pi + n < n_pool_out && sq.slots[first_kept / kpool + pi + n] == r0 + (int32_t) n) {
                     ++n;
                 }
                 io.write_tensor(layer.pooled, (size_t) r0*row, (size_t) n*row);
@@ -1576,16 +1619,13 @@ void llama_memory_hybrid_idx::kstore_state_write(llama_io_write_i & io, llama_se
             }
         }
 
-        const uint32_t n_cell = (uint32_t) sq.cells.size();
-        const uint32_t t0     = n_cell/kpool*kpool;
-        const uint32_t n_tail = n_cell - t0;
-        io.write(&n_tail, sizeof(n_tail));
+        io.write(&n_raw, sizeof(n_raw));
 
-        std::vector<int32_t> rows(n_tail, -1);
-        for (uint32_t t = 0; t < n_tail; ++t) {
-            const int32_t   rank = (int32_t) (t0 + t);
-            const llama_pos pos  = sq.cells[t0 + t].first;
-            rows[t] = ks.ring_of[(int64_t) sq.strm*kv_size + sq.cells[t0 + t].second];
+        std::vector<int32_t> rows(n_raw, -1);
+        for (uint32_t t = 0; t < n_raw; ++t) {
+            const uint32_t rank = t0 + t;
+            const llama_pos pos  = sq.cells[first_kept + rank].first;
+            rows[t] = ks.ring_of[(int64_t) sq.strm*kv_size + sq.cells[first_kept + rank].second];
             const uint8_t have = rows[t] >= 0;
             io.write(&rank, sizeof(rank));
             io.write(&pos,  sizeof(pos));
@@ -1593,7 +1633,7 @@ void llama_memory_hybrid_idx::kstore_state_write(llama_io_write_i & io, llama_se
         }
 
         for (const auto & layer : ks.layers) {
-            for (uint32_t t = 0; t < n_tail; ++t) {
+            for (uint32_t t = 0; t < n_raw; ++t) {
                 if (rows[t] >= 0) {
                     io.write_tensor(layer.ring, (size_t) rows[t]*row, row);
                 }
@@ -1608,6 +1648,8 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
     const uint32_t kpool   = get_kpool();
     const int64_t  kv_size = get_idx_cells()->get_size();
     const size_t   row     = ks.row_size();
+
+    const bool keep_all_raw = ks.n_ring >= ks.n_cells;
 
     uint32_t magic   = 0;
     uint32_t n_layer = 0;
@@ -1630,12 +1672,11 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
         throw std::runtime_error(format("compact indexer cache state: %u layers of %u type %d pooled by %u, the cache has %zu of %u type %d by %u",
                 n_layer, n_embd, type, key_cache_r, ks.layers.size(), (uint32_t) ks.n_embd, (int) ks.type, kpool));
     }
-    if (mode != (partial ? 1u : 0u)) {
+    if (mode != (partial ? 1u : (keep_all_raw ? 2u : 0u))) {
         throw std::runtime_error("compact indexer cache state: partial flag mismatch");
     }
 
     if (!partial) {
-
         stale_pos_t stale = stale_pos_clean();
         if (seq_id < 0) {
             stale.fill(0);
@@ -1648,17 +1689,20 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
             throw std::runtime_error("compact indexer cache state: no pooled slot left for the restored pools");
         }
 
-        ks.ring_forget([&](auto && f) {
-            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                if (seq_id >= 0 && s != seq_id) {
+        if (seq_id >= 0) {
+
+            ks.stamp_begin();
+            for (llama_seq_id s2 = 0; s2 < LLAMA_MAX_SEQ; ++s2) {
+                if (s2 == seq_id) {
                     continue;
                 }
-                const auto & sq = kpool_lay->seqs[s];
-                for (const auto & c : sq.cells) {
-                    f((int64_t) sq.strm*kv_size + c.second);
+                const auto & sq2 = kpool_lay->seqs[s2];
+                for (const auto & c : sq2.cells) {
+                    ks.stamp[(int64_t) sq2.strm*kv_size + c.second] = ks.stamp_cur;
                 }
             }
-        });
+            ks.ring_release_unstamped();
+        }
     }
 
     uint32_t n_seq = 0;
@@ -1680,9 +1724,10 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
         uint32_t n_pool = 0;
         io.read(&n_pool, sizeof(n_pool));
 
-        if (n_pool != (partial ? 0 : sq.pools.size())) {
-            throw std::runtime_error(format("compact indexer cache state: seq %d has %u pools, the restored cells make %zu",
-                    s, n_pool, partial ? (size_t) 0 : sq.pools.size()));
+        const uint32_t expect = partial ? 0 : (uint32_t) sq.pools.size();
+        if (n_pool != expect && !(mode == 2 && n_pool == 0)) {
+            throw std::runtime_error(format("compact indexer cache state: seq %d has %u pools, the restored cells make %u",
+                    s, n_pool, partial ? 0u : (unsigned) sq.pools.size()));
         }
 
         for (const auto & layer : ks.layers) {
@@ -1698,26 +1743,27 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
             }
         }
 
-        uint32_t n_tail = 0;
-        io.read(&n_tail, sizeof(n_tail));
-        if (n_tail >= kpool) {
-            throw std::runtime_error(format("compact indexer cache state: seq %d has an incomplete pool of %u cells", s, n_tail));
+        uint32_t n_raw = 0;
+        io.read(&n_raw, sizeof(n_raw));
+        if (mode == 2 ? (n_raw > sq.cells.size()) : (n_raw >= kpool)) {
+            throw std::runtime_error(format("compact indexer cache state: seq %d has %u raw keys, at most %u fit",
+                    s, n_raw, mode == 2 ? (unsigned) sq.cells.size() : (unsigned) (kpool - 1)));
         }
 
-        std::vector<int32_t> rows(n_tail, -1);
-        std::vector<uint8_t> have(n_tail, 0);
-        for (uint32_t t = 0; t < n_tail; ++t) {
+        std::vector<int32_t> rows(n_raw, -1);
+        std::vector<uint8_t> have(n_raw, 0);
+        for (uint32_t t = 0; t < n_raw; ++t) {
             int32_t   rank = -1;
             llama_pos pos  = -1;
             io.read(&rank,    sizeof(rank));
             io.read(&pos,     sizeof(pos));
             io.read(&have[t], sizeof(have[t]));
 
-            if (!have[t] || rank < 0 || (size_t) rank >= sq.cells.size() || sq.cells[rank].first != pos) {
+            if (!have[t] || rank < 0 || (size_t) rank >= sq.cells.size() || sq.cells[(size_t) rank].first != pos) {
                 continue;
             }
 
-            const int64_t g = (int64_t) sq.strm*kv_size + sq.cells[rank].second;
+            const int64_t g = (int64_t) sq.strm*kv_size + sq.cells[(size_t) rank].second;
             if (!ks.ring_take(g)) {
                 throw std::runtime_error("compact indexer cache state: the raw-key ring is full");
             }
@@ -1725,7 +1771,7 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
         }
 
         for (const auto & layer : ks.layers) {
-            for (uint32_t t = 0; t < n_tail; ++t) {
+            for (uint32_t t = 0; t < n_raw; ++t) {
                 if (!have[t]) {
                     continue;
                 }
@@ -1733,6 +1779,15 @@ void llama_memory_hybrid_idx::kstore_state_read(llama_io_read_i & io, llama_seq_
                     io.read_tensor(layer.ring, (size_t) rows[t]*row, row);
                 } else {
                     io.read(scratch.data(), row);
+                }
+            }
+        }
+
+        if (mode == 2 && n_pool == 0) {
+
+            for (uint32_t pi = 0; pi < sq.pools.size(); ++pi) {
+                if (sq.slots[pi] >= 0) {
+                    ks.slot_dirty[(size_t) sq.slots[pi]] = 1;
                 }
             }
         }
@@ -1927,8 +1982,29 @@ bool llama_memory_hybrid_idx_context::apply() {
         if (mem->get_kstore() != nullptr) {
 
             kpool_st->fresh.clear();
-            res = mem->kstore_sync(llama_memory_hybrid_idx::stale_pos_clean(), kpool_st->fresh) &&
-                  mem->kstore_apply(sinfos_kpool[i_cur], kpool_st->fresh);
+            res = mem->kstore_sync(llama_memory_hybrid_idx::stale_pos_clean(), kpool_st->fresh);
+            if (res) {
+
+                const auto & lay = mem->kpool_layout_get();
+                for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    const auto & sq = lay.seqs[s];
+                    for (uint32_t pi = 0; pi < sq.pools.size(); ++pi) {
+                        const int32_t r = sq.slots[pi];
+                        if (r >= 0 && mem->kstore->slot_dirty[(size_t) r]) {
+                            kpool_st->fresh.emplace_back(s, pi);
+                        }
+                    }
+                }
+                res = mem->kstore_apply(sinfos_kpool[i_cur], kpool_st->fresh);
+            }
+            if (res) {
+                for (const auto & [s, pi] : kpool_st->fresh) {
+                    const int32_t r = mem->kpool_layout_get().seqs[s].slots[pi];
+                    if (r >= 0) {
+                        mem->kstore->slot_dirty[(size_t) r] = 0;
+                    }
+                }
+            }
         } else {
             mem->kpool_layout_update();
         }

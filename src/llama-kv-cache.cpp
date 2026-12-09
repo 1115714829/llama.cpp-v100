@@ -1090,6 +1090,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (head_cur > cells.get_used() + 2*n_tokens) {
             head_cur = 0;
         }
+        const uint32_t head_start = cells.size() > 0 ? head_cur % cells.size() : 0;
 
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
@@ -1163,6 +1164,55 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             }
 
             if (n_tested >= cells.size()) {
+
+                if (!cont && evict_oldest_on_full && swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && n_tokens > 0) {
+                    const uint32_t tok_beg = n_stream > 1 ? s * n_tokens : 0;
+                    const uint32_t tok_end = tok_beg + n_tokens;
+                    llama_pos ubatch_min_pos = ubatch.pos[tok_beg];
+                    for (uint32_t ti = tok_beg + 1; ti < tok_end; ++ti) {
+                        ubatch_min_pos = std::min(ubatch_min_pos, ubatch.pos[ti]);
+                    }
+
+                    const uint32_t csize = cells.size();
+                    std::vector<uint8_t> picked(csize, 0);
+                    for (const uint32_t idx : res.idxs[s]) {
+                        picked[idx] = 1;
+                    }
+
+                    struct evict_cand {
+                        llama_pos pos;
+                        uint32_t  dist;
+                        uint32_t  idx;
+                    };
+
+                    std::vector<evict_cand> cands;
+                    cands.reserve((size_t) csize - res.idxs[s].size());
+                    for (uint32_t idx = 0; idx < csize; ++idx) {
+                        if (picked[idx] || cells.is_empty(idx) || cells.seq_count(idx) != 1) {
+                            continue;
+                        }
+                        const llama_pos pos_cell = cells.pos_get(idx);
+                        if (pos_cell < ubatch_min_pos) {
+                            const uint32_t dist = (idx + csize - head_start) % csize;
+                            cands.push_back({ pos_cell, dist, idx });
+                        }
+                    }
+
+                    const size_t need = (size_t) n_tokens - res.idxs[s].size();
+                    if (cands.size() >= need) {
+                        auto cmp_oldest = [](const evict_cand & a, const evict_cand & b) {
+                            return a.pos != b.pos ? a.pos < b.pos : a.dist < b.dist;
+                        };
+                        std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t) need, cands.end(), cmp_oldest);
+                        for (size_t k = 0; k < need; ++k) {
+                            res.idxs[s].push_back(cands[k].idx);
+                        }
+                        std::sort(res.idxs[s].begin(), res.idxs[s].end(), [csize, head_start](uint32_t a, uint32_t b) {
+                            return ((a + csize - head_start) % csize) < ((b + csize - head_start) % csize);
+                        });
+                        break;
+                    }
+                }
                 //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
                 return { };
             }
