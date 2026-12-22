@@ -34,6 +34,10 @@ struct mtmd_image_preprocessor {
 
     virtual ~mtmd_image_preprocessor() = default;
     virtual mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const = 0;
+    // video frames may use a different resize rule (e.g. Muse Glimmer 1.5 video compression)
+    virtual mtmd_image_preproc_out preprocess_video_frame(const clip_image_u8 & img) const { return preprocess(img); }
+    // model-specific max sampled video frames (0 = no limit)
+    virtual int get_video_max_frames() const { return 0; }
 };
 
 /**
@@ -299,4 +303,6 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess_video_frame(const clip_image_u8 & img) const override;
+    int get_video_max_frames() const override;
 };

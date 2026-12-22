@@ -1872,3 +1872,25 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const cl
     output.append(hparams, resized_image, true);
     return output;
 }
+
+// 1.5 video: the frame grid is aligned to the extra video_pool_factor so that the in-graph
+// pf x pf average pool before the pixel shuffle never truncates
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const clip_image_u8 & img) const {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge * hparams.video_pool_factor;
+    const int max_tokens = hparams.video_max_frame_tokens;
+
+    const clip_image_size original_size = img.get_size();
+    const clip_image_size target_size   = muse_glimmer_grid_size(
+        original_size.width, original_size.height, patch_hw, max_tokens);
+
+    clip_image_u8 resized_image;
+    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, resized_image, true);
+    return output;
+}
+
+int mtmd_image_preprocessor_muse_glimmer::get_video_max_frames() const {
+    return hparams.video_max_frames;
+}
